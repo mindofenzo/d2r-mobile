@@ -54,6 +54,7 @@ SRC=\
 	dm_i18n.c \
 	dm_kills.c \
 	dm_lootfilter.c \
+	dm_modmenu.c \
 	dm_movie_decode.c \
 	dm_namegen.c \
 	dm_padmode.c \
