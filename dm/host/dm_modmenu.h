@@ -5,22 +5,38 @@
 
 // Toggle / selector keys passed from Android ModMenuOverlay via JNI
 enum {
-    DM_MOD_GOD_MODE   = 0,  // 0 = Off, 1 = On (Player + Friendly Allies full HP & Stamina)
-    DM_MOD_INF_MANA   = 1,  // 0 = Off, 1 = On (Player full Mana)
-    DM_MOD_ONE_HIT    = 2,  // 0 = Off, 1 = On (Hostile monsters set to 1 HP)
-    DM_MOD_XP_MUL     = 3,  // 1, 2, 5, 10, 25
-    DM_MOD_GOLD_MUL   = 4,  // 1, 5, 10, 50
-    DM_MOD_SPEED_LVL  = 5,  // 0 = 1x, 1 = 1.5x, 2 = 2x, 3 = 3x (FRW / IAS / FCR)
-    DM_MOD_DROP_LVL   = 6,  // 0 = Off, 1 = 5x, 2 = 10x, 3 = 25x, 4 = 100x (MF + ItemRatio + NoDrop)
+    DM_MOD_GOD_MODE   = 0,   // 0/1: Player + Friendly Allies full HP & Stamina
+    DM_MOD_INF_MANA   = 1,   // 0/1: Player full Mana
+    DM_MOD_ONE_HIT    = 2,   // 0/1: Hostile monsters set to 1 HP
+    DM_MOD_XP_MUL     = 3,   // 1, 2, 5, 10, 25
+    DM_MOD_GOLD_MUL   = 4,   // 1, 5, 10, 50
+    DM_MOD_SPEED_LVL  = 5,   // 0 = 1x, 1 = 1.5x, 2 = 2x, 3 = 3x (FRW / IAS / FCR)
+    DM_MOD_DROP_LVL   = 6,   // 0 = Off, 1 = 5x, 2 = 10x, 3 = 25x, 4 = 100x
+    DM_MOD_GRANT_TP   = 7,   // 0/1: Grant Teleport oskill (Enigma mode for any class)
+    DM_MOD_GRANT_BO   = 8,   // 0/1: Grant Battle Orders oskill (Call to Arms mode)
+    DM_MOD_ALL_SKILLS = 9,   // 0, 2, 5, 10 (+All Skills)
+    DM_MOD_MAX_RES    = 10,  // 0/1: Max All Resistances (+95% & +20% max cap)
+    DM_MOD_CRIT_MODE  = 11,  // 0/1: 100% Crushing Blow + 100% Deadly Strike
+    DM_MOD_INF_DUR    = 12,  // 0/1: Auto-repair all equipped gear
+    DM_MOD_DIFF_LVL   = 13,  // 0 = 1x Normal, 1 = 0.5x Story, 2 = 2x Heroic, 3 = 4x Brutal
 };
 
 // One-shot action IDs triggered from ModMenuOverlay
 enum {
-    DM_MOD_ACT_STAT_PTS   = 1,  // +10 Unspent Stat Points
-    DM_MOD_ACT_SKILL_PTS  = 2,  // +5 Unspent Skill Points
-    DM_MOD_ACT_GOLD_100K  = 3,  // +100,000 Gold (person + stash overflow)
-    DM_MOD_ACT_FULL_HEAL  = 4,  // Instant full HP / Mana / Stamina
-    DM_MOD_ACT_RESET_ALL  = 5,  // Turn off all toggles & multipliers
+    DM_MOD_ACT_STAT_PTS      = 1,
+    DM_MOD_ACT_SKILL_PTS     = 2,
+    DM_MOD_ACT_GOLD_100K     = 3,
+    DM_MOD_ACT_FULL_HEAL     = 4,
+    DM_MOD_ACT_RESET_ALL     = 5,
+    DM_MOD_ACT_IDENT_ALL     = 10,
+    DM_MOD_ACT_PACK_ENIGMA   = 11,
+    DM_MOD_ACT_PACK_SPIRIT   = 12,
+    DM_MOD_ACT_PACK_INSIGHT  = 13,
+    DM_MOD_ACT_PACK_INFINITY = 14,
+    DM_MOD_ACT_PACK_RESPEC   = 15,
+    DM_MOD_ACT_DROP_UNIQUES  = 16,
+    DM_MOD_ACT_WARP_BASE     = 100,   // 100 + level_id (1..255)
+    DM_MOD_ACT_SPAWN_BASE    = 1000,  // 1000 + monster_class_id
 };
 
 void dm_modmenu_set(int key, int value);
