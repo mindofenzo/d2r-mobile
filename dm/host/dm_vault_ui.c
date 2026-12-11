@@ -35,7 +35,11 @@ enum { VCOLS = 3, VROWS = 4, VPER = VCOLS * VROWS, VSET_ROWS = 7, VSET_N = 6, VU
 enum { ST_NONE, ST_SEEN, ST_STORED };
 int dm_vault_has(int kind, int idx); int dm_vault_gen(void);   // dm_vault.c
 static _Atomic int g_dirty = 1, g_flip, g_sub_req = -1;
-static int g_sub, g_part, g_page[VT_NPART + 1], g_tiers = 7;   // g_page[VT_NPART] = 套装页 | g_page[VT_NPART] = set page
+#ifdef VT_MAX_PART
+static int g_sub, g_part, g_page[VT_MAX_PART + 1], g_tiers = 7;
+#else
+static int g_sub, g_part, g_page[VT_NPART + 1], g_tiers = 7;
+#endif   // g_page[VT_NPART] = 套装页 | g_page[VT_NPART] = set page
 static int g_pg_cur, g_pg_tot;   // 底部页码：第几页（1 起）、共几页 | Bottom page number: which page (from 1), total pages
 static int g_drop_id;   // 拖进编年史页、等放回原格后存入的那件 | The item dragged into the chronicle page, to be stored once it is put back into its original cell
 static char g_query[64]; static int g_page_q;
@@ -321,7 +325,11 @@ static int vu_has(const char *name, const char *q) {
 // 搜索：名字包含搜索字（游戏此刻显示的名字：开了旧译名就是旧译名）的暗金与套装件，跨部位；存着 → 收录过 → 没遇到过，同状态按表里的次序。放在暗金那张 3×6 格里，套装件名字绿色
 // Search: unique and set items whose name contains the search text (the name the game currently displays: with legacy translations on, that is the legacy name), across slots; stored → recorded → never encountered, and within the same state in table order. Placed in the unique 3×6 grid, with set item names in green
 static void vu_search(uint8_t *b, uint64_t vt) {
+#ifdef VT_MAX_ROW
+    static int list[VT_MAX_ROW]; int n = 0, nu = 0, ns = 0;
+#else
     static int list[VT_NROW]; int n = 0, nu = 0, ns = 0;
+#endif
     for (int st = ST_STORED; st >= ST_NONE; st--) for (int i = 0; i < VT_NROW; i++) { const vt_row *r = &vt_rows[i]; if (vu_state(b, r) != st || !vu_has(vu_name(b, r->key), g_query)) continue; list[n++] = i; if (r->kind) nu++; else ns++; }
     int pages = n ? (n + VPER - 1) / VPER : 1; if (g_page_q >= pages) g_page_q = pages - 1; if (g_page_q < 0) g_page_q = 0;
     char buf[160]; snprintf(buf, sizeof buf, dm_str(b, "dmVaultSearch"), g_query, n, nu, ns); vu_text(b, vu_find(vt, "TouchV_Stats", 0), buf);
