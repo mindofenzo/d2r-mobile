@@ -1,4 +1,4 @@
-// In-app Android Mod Menu v5 backend for D2R Mobile.
+// In-app Android Mod Menu v6.1 backend for D2R Mobile (AI Squad + Formation + Merc Roles/Auras).
 // Runs on the server tick (dm_modmenu_server_tick called from diag.c) and exposes
 // thread-safe atomic controls called from JNI (jni_android.c).
 //
@@ -53,6 +53,7 @@ enum {
     STAT_ED_MAX        = 17,
     STAT_ED_MIN        = 18,
     STAT_MANA_REGEN    = 27,
+    STAT_DAMAGE_REDUCED = 36,
     STAT_FIRE_RES      = 39,
     STAT_MAX_FIRE_RES  = 40,
     STAT_LTNG_RES      = 41,
@@ -65,6 +66,7 @@ enum {
     STAT_MANA_LEECH    = 62,
     STAT_DURABILITY    = 72,
     STAT_MAXDURABILITY = 73,
+    STAT_HPREGEN       = 74,
     STAT_MAXHP_PCT     = 76,
     STAT_MAXMANA_PCT   = 77,
     STAT_GOLD_FIND     = 79,
@@ -80,7 +82,9 @@ enum {
     STAT_ALL_SKILLS    = 127,
     STAT_CRUSHING_BLOW = 136,
     STAT_DEADLY_STRIKE = 141,
+    STAT_ITEM_AURA     = 151,
     STAT_CBF           = 153,
+    STAT_ALIGNMENT     = 172,
     STAT_FIRE_MASTERY  = 329,
     STAT_LTNG_MASTERY  = 330,
     STAT_COLD_MASTERY  = 331,
@@ -95,6 +99,22 @@ enum {
     SKILL_TELEPORT       = 54,
     SKILL_BATTLE_ORDERS  = 149,
     SKILL_BATTLE_COMMAND = 155,
+    SKILL_INTERACT           = 357,
+    SKILL_VALKYRIE           = 32,
+    SKILL_CLAY_GOLEM         = 75,
+    SKILL_CONFUSE            = 81,
+    SKILL_FIRE_GOLEM         = 94,
+    SKILL_CONCENTRATION      = 113,
+    SKILL_HOLY_FREEZE        = 114,
+    SKILL_MEDITATION         = 120,
+    SKILL_FANATICISM         = 122,
+    SKILL_CONVICTION         = 123,
+    SKILL_RAVEN              = 221,
+    SKILL_OAK_SAGE           = 226,
+    SKILL_HEART_OF_WOLVERINE = 236,
+    SKILL_DIRE_WOLF          = 237,
+    SKILL_GRIZZLY            = 247,
+    SKILL_SHADOW_MASTER      = 279,
 };
 
 // Atomic settings written from UI thread, read on server tick
@@ -114,6 +134,14 @@ static _Atomic int g_inf_dur       = 0;
 static _Atomic int g_diff_lvl      = 0;
 static _Atomic int g_player_class  = -1;
 static _Atomic int g_active_build  = 0;
+static _Atomic int g_map_reveal    = 0;
+static _Atomic int g_squad_stance  = 0;
+static _Atomic int g_squad_power   = 1;
+static _Atomic int g_squad_regroup = 1;
+static _Atomic int g_merc_role     = 0;
+static _Atomic int g_merc_aura     = 0;
+static _Atomic int g_no_clip       = 0;
+static _Atomic int g_chaos_mode    = 0;
 static _Atomic int g_in_game       = 0;
 
 // Pending one-shot actions
@@ -130,7 +158,11 @@ static _Atomic int g_pending_full_setup = 0;
 static _Atomic int g_pending_revert     = 0;
 static _Atomic int g_pending_unlock_all = 0;
 static _Atomic int g_pending_kit_merc   = 0;
-static _Atomic int g_pending_sunder     = 0;
+static _Atomic int g_pending_sunder        = 0;
+static _Atomic int g_pending_squad_summon  = 0;
+static _Atomic int g_pending_squad_regroup = 0;
+static _Atomic int g_pending_riot          = 0;
+static _Atomic int g_pending_ally_spawn    = 0;
 
 // Delta tracking so toggling modifiers or switching builds cleanly restores original stats
 static int g_applied_xp_pct     = -1;
@@ -160,6 +192,25 @@ static uint32_t g_revert_next_tick = 0;
 // Kit-Out-Merc state machine (spawns & equips Helm/Armor/Weapon onto hired merc via 0x5b)
 static int g_merc_idx = -1;
 static uint32_t g_merc_next_tick = 0;
+
+// Full Map Reveal (Maphack) incremental room-reveal state (16 rooms/tick, zero stutter)
+static uint64_t g_mr_lv_seen = 0;
+static uint64_t g_mr_lv_done = 0;
+static uint64_t g_mr_next_room = 0;
+static uint32_t g_mr_start_tick = 0;
+
+// v6 AI Squad summoner queue & Mercenary aura tracking
+static int g_sq_queue[16];
+static int g_sq_len = 0;
+static int g_sq_idx = 0;
+static uint32_t g_sq_next_tick = 0;
+static uint32_t g_sq_wait_start = 0;
+static int g_applied_merc_aura = -1;
+static uint64_t g_applied_merc_unit = 0;
+static int g_applied_no_clip = 0;
+static uint32_t g_last_chaos_tick = 0;
+static uint32_t g_boss_allies[16];
+static int g_boss_ally_n = 0;
 
 // Drop-rate table backup (mirrors dm_custom.c's TreasureClassEx & ItemRatio scaling)
 enum { TC_REC = 0x1e8, IR_REC = 0x44 };
@@ -208,7 +259,7 @@ static const build_preset_t k_builds[17] = {
     // 1: Amazon - Lightning Javazon
     // Equipped: Titan's Revenge, Stormshield, Griffon's Eye, Arkaine's Valor, Razortail, Dracul's, War Travs, Raven Frost, SoJ, Highlord's + Charms
     { 0, { 35, 24, 34, 14, 20, 33, 32, 0 },
-      { 35, 24, 34, 54, 32 }, { 20, 149, 155, 28, 54 },
+      { 35, 24, 34, 54, 357 }, { 32, 149, 155, 20, 28 },
       6, 45, 75, 45, 50,  40, 10, 1,  200, 50, 40, 100,
       0, 0, 0, 8, 8, 0,  0, 15, 0, 0,  0, 45, 0, 0,  1, 1,
       { { "ama ", 281, 1 }, { "uit ", 253, 1 }, { "ci3 ", 336, 1 }, { "upl ", 251, 1 },
@@ -218,7 +269,7 @@ static const build_preset_t k_builds[17] = {
     // 2: Amazon - Multishot / Strafe Bowazon
     // Equipped: Windforce (2H), Andariel's Visage, Tyrael's Might, Razortail, Dracul's, War Travs, Raven Frost, Raven Frost, Highlord's + Charms
     { 0, { 12, 26, 22, 9, 23, 33, 32, 0 },
-      { 12, 26, 22, 54, 32 }, { 28, 149, 155, 32, 54 },
+      { 12, 26, 22, 54, 357 }, { 32, 149, 155, 28, 54 },
       4, 0, 95, 65, 50,  40, 10, 1,  150, 50, 40, 80,
       300, 35, 60, 10, 8, 200,  0, 0, 0, 0,  0, 0, 0, 0,  1, 1,
       { { "6lw ", 266, 1 }, { "usk ", 345, 1 }, { "uar ", 311, 1 }, { "zvb ", 243, 1 },
@@ -228,7 +279,7 @@ static const build_preset_t k_builds[17] = {
     // 3: Sorceress - Blizzard Sorceress
     // Equipped: Death's Fathom, Lidless Wall, Nightwing's Veil, Ormus' Robes, Arachnid Mesh, Magefist, War Travs, 2x SoJ, Mara's + Charms
     { 1, { 59, 45, 55, 39, 65, 42, 40, 54, 0 },
-      { 59, 45, 55, 54, 42 }, { 40, 149, 155, 43, 54 },
+      { 59, 45, 55, 54, 357 }, { 40, 149, 155, 42, 43 },
       6, 65, 0, 45, 50,  40, 10, 1,  250, 50, 50, 150,
       0, 0, 0, 0, 0, 0,  0, 0, 25, 0,  0, 0, 45, 0,  0, 1,
       { { "obf ", 354, 1 }, { "xsh ", 230, 1 }, { "uhm ", 343, 1 }, { "uui ", 358, 1 },
@@ -238,7 +289,7 @@ static const build_preset_t k_builds[17] = {
     // 4: Sorceress - ES Nova Sorceress
     // Equipped: Oculus, Lidless Wall, Griffon's Eye, Vipermagi, Arachnid Mesh, Magefist, Sandstorm Trek, 2x SoJ, Mara's + Charms
     { 1, { 48, 42, 63, 43, 58, 37, 54, 0 },
-      { 48, 42, 43, 54, 58 }, { 58, 149, 155, 42, 54 },
+      { 48, 42, 43, 54, 357 }, { 58, 149, 155, 42, 54 },
       6, 65, 0, 45, 50,  40, 10, 1,  450, 40, 100, 120,
       0, 0, 0, 0, 0, 0,  0, 15, 0, 0,  0, 55, 0, 0,  0, 1,
       { { "oba ", 284, 1 }, { "xsh ", 230, 1 }, { "ci3 ", 336, 1 }, { "xea ", 210, 1 },
@@ -248,7 +299,7 @@ static const build_preset_t k_builds[17] = {
     // 5: Necromancer - Summoner (Fishymancer)
     // Equipped: Arm of King Leoric, Homunculus, Shako, Vipermagi, Arachnid Mesh, Magefist, Marrowwalk, 2x SoJ, Mara's + Charms
     { 2, { 70, 69, 74, 66, 75, 89, 87, 68, 0 },
-      { 74, 66, 70, 54, 87 }, { 75, 149, 155, 68, 54 },
+      { 74, 66, 70, 54, 357 }, { 87, 149, 155, 75, 68 },
       8, 85, 0, 50, 50,  40, 10, 1,  250, 50, 50, 150,
       0, 0, 0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  1, 1,
       { { "9bw ", 141, 1 }, { "nea ", 280, 1 }, { "uap ", 248, 1 }, { "xea ", 210, 1 },
@@ -258,7 +309,7 @@ static const build_preset_t k_builds[17] = {
     // 6: Necromancer - Poison Nova Necro
     // Equipped: Death's Web, Homunculus, Shako, Vipermagi, Arachnid Mesh, Magefist, Sandstorm Trek, 2x SoJ, Mara's + Charms
     { 2, { 92, 83, 73, 91, 74, 75, 68, 0 },
-      { 92, 91, 74, 54, 75 }, { 68, 149, 155, 83, 54 },
+      { 92, 91, 74, 54, 357 }, { 75, 149, 155, 68, 83 },
       6, 85, 0, 50, 50,  40, 10, 1,  250, 50, 50, 120,
       0, 0, 0, 0, 0, 0,  0, 0, 0, 30,  0, 0, 0, 45,  1, 1,
       { { "7gw ", 299, 1 }, { "nea ", 280, 1 }, { "uap ", 248, 1 }, { "xea ", 210, 1 },
@@ -268,7 +319,7 @@ static const build_preset_t k_builds[17] = {
     // 7: Paladin - Blessed Hammer (Hammerdin)
     // Equipped: Wizardspike, Herald of Zakarum, Shako, Vipermagi, Arachnid Mesh, Magefist, War Travs, 2x SoJ, Mara's + Charms
     { 3, { 112, 113, 115, 108, 117, 0 },
-      { 112, 113, 115, 54, 117 }, { 117, 149, 155, 101, 54 },
+      { 112, 113, 115, 54, 357 }, { 117, 149, 155, 101, 54 },
       8, 65, 0, 50, 50,  40, 15, 1,  250, 60, 60, 150,
       0, 0, 0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  1, 1,
       { { "7dg ", 262, 1 }, { "pa9 ", 285, 1 }, { "uap ", 248, 1 }, { "xea ", 210, 1 },
@@ -278,7 +329,7 @@ static const build_preset_t k_builds[17] = {
     // 8: Paladin - FoH / Smiter Hybrid
     // Equipped: Astreon's Iron Ward, Herald of Zakarum, Shako, Vipermagi, Arachnid Mesh, Dracul's, Gore Rider, Raven Frost, SoJ, Mara's + Charms
     { 3, { 121, 101, 123, 117, 97, 122, 0 },
-      { 121, 101, 97, 54, 123 }, { 122, 149, 155, 117, 54 },
+      { 121, 101, 123, 54, 357 }, { 97, 149, 155, 122, 117 },
       6, 85, 60, 50, 50,  40, 15, 1,  250, 60, 60, 120,
       150, 60, 40, 10, 0, 150,  0, 15, 0, 0,  0, 30, 0, 0,  1, 1,
       { { "7ws ", 380, 1 }, { "pa9 ", 285, 1 }, { "uap ", 248, 1 }, { "xea ", 210, 1 },
@@ -288,7 +339,7 @@ static const build_preset_t k_builds[17] = {
     // 9: Barbarian - War Cry (Singer Barb)
     // Equipped: Wizardspike, Lidless Wall, Arreat's Face, Vipermagi, Arachnid Mesh, Magefist, War Travs, 2x SoJ, Mara's + Charms
     { 4, { 154, 146, 137, 130, 149, 155, 142, 153, 0 },
-      { 154, 146, 142, 54, 130 }, { 137, 149, 155, 142, 54 },
+      { 154, 146, 142, 54, 357 }, { 130, 149, 155, 137, 142 },
       8, 65, 0, 50, 50,  40, 10, 1,  450, 50, 80, 180,
       0, 0, 0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  1, 0,
       { { "7dg ", 262, 1 }, { "xsh ", 230, 1 }, { "baa ", 279, 1 }, { "xea ", 210, 1 },
@@ -298,7 +349,7 @@ static const build_preset_t k_builds[17] = {
     // 10: Barbarian - Whirlwind / Berserk Barb
     // Equipped: Azurewrath, Stormshield, Arreat's Face, Arkaine's Valor, Verdungo's, Dracul's, Gore Rider, Raven Frost, SoJ, Highlord's + Charms
     { 4, { 151, 127, 152, 149, 155, 145, 153, 142, 0 },
-      { 151, 152, 142, 54, 149 }, { 152, 149, 155, 142, 54 },
+      { 151, 152, 142, 54, 357 }, { 149, 155, 142, 152, 54 },
       4, 0, 85, 60, 50,  40, 10, 1,  150, 50, 40, 100,
       350, 55, 70, 12, 10, 200,  0, 0, 0, 0,  0, 0, 0, 0,  1, 0,
       { { "7cr ", 301, 1 }, { "uit ", 253, 1 }, { "baa ", 279, 1 }, { "upl ", 251, 1 },
@@ -308,7 +359,7 @@ static const build_preset_t k_builds[17] = {
     // 11: Druid - Wind Druid (Tornado / Hurricane)
     // Equipped: Wizardspike, Lidless Wall, Jalal's Mane, Vipermagi, Arachnid Mesh, Magefist, War Travs, 2x SoJ, Mara's + Charms
     { 5, { 245, 250, 235, 240, 226, 247, 0 },
-      { 245, 250, 235, 54, 247 }, { 226, 149, 155, 240, 54 },
+      { 245, 250, 235, 54, 357 }, { 226, 149, 155, 247, 240 },
       8, 65, 0, 50, 50,  40, 10, 1,  250, 60, 60, 140,
       0, 0, 0, 0, 0, 0,  0, 0, 20, 0,  0, 0, 30, 0,  1, 1,
       { { "7dg ", 262, 1 }, { "xsh ", 230, 1 }, { "dra ", 287, 1 }, { "xea ", 210, 1 },
@@ -318,7 +369,7 @@ static const build_preset_t k_builds[17] = {
     // 12: Druid - Fire Druid (Fissure / Armageddon)
     // Equipped: Wizardspike, Lidless Wall, Ravenlore, Vipermagi, Arachnid Mesh, Magefist, War Travs, 2x SoJ, Mara's + Charms
     { 5, { 234, 249, 244, 229, 225, 226, 247, 0 },
-      { 234, 249, 244, 54, 229 }, { 226, 149, 155, 247, 225 },
+      { 234, 249, 244, 54, 357 }, { 226, 149, 155, 247, 229 },
       8, 65, 0, 50, 50,  40, 10, 1,  250, 60, 60, 120,
       0, 0, 0, 0, 0, 0,  30, 0, 0, 0,  45, 0, 0, 0,  1, 1,
       { { "7dg ", 262, 1 }, { "xsh ", 230, 1 }, { "dre ", 350, 1 }, { "xea ", 210, 1 },
@@ -328,7 +379,7 @@ static const build_preset_t k_builds[17] = {
     // 13: Assassin - Lightning Trapsin
     // Equipped: Bartuc's, Stormshield, Griffon's Eye, Vipermagi, Arachnid Mesh, Magefist, War Travs, 2x SoJ, Mara's + Charms
     { 6, { 271, 276, 261, 256, 267, 273, 264, 263, 0 },
-      { 271, 276, 256, 54, 273 }, { 267, 149, 155, 264, 54 },
+      { 271, 276, 256, 54, 357 }, { 267, 149, 155, 273, 264 },
       8, 65, 65, 60, 50,  40, 10, 1,  250, 50, 50, 140,
       0, 0, 0, 0, 0, 0,  0, 15, 0, 0,  0, 45, 0, 0,  1, 1,
       { { "9tw ", 286, 1 }, { "uit ", 253, 1 }, { "ci3 ", 336, 1 }, { "xea ", 210, 1 },
@@ -338,7 +389,7 @@ static const build_preset_t k_builds[17] = {
     // 14: Assassin - Phoenix Strike (Mosaic Style)
     // Equipped: Bartuc's, Stormshield, Griffon's Eye, Arkaine's Valor, Arachnid Mesh, Dracul's, Gore Rider, Raven Frost, SoJ, Mara's + Charms
     { 6, { 280, 269, 274, 259, 255, 267, 263, 264, 0 },
-      { 280, 269, 274, 255, 54 }, { 259, 149, 155, 267, 264 },
+      { 280, 269, 255, 54, 357 }, { 274, 149, 155, 267, 264 },
       6, 45, 95, 60, 50,  40, 10, 1,  200, 50, 50, 120,
       180, 50, 40, 12, 10, 180,  30, 30, 30, 0,  40, 40, 40, 0,  1, 1,
       { { "9tw ", 286, 1 }, { "uit ", 253, 1 }, { "ci3 ", 336, 1 }, { "upl ", 251, 1 },
@@ -348,7 +399,7 @@ static const build_preset_t k_builds[17] = {
     // 15: Warlock - Echoing Strike / Hex Purge
     // Equipped: Dreadfang (2H), Unique Warlock Helm (419), Vipermagi, Arachnid Mesh, Magefist, Wraithstep, Raven Frost, SoJ, Mara's + Charms
     { 7, { 388, 389, 392, 385, 386, 384, 374, 377, 390 },
-      { 388, 389, 392, 390, 386 }, { 385, 149, 155, 377, 54 },
+      { 388, 389, 392, 390, 357 }, { 386, 149, 155, 377, 54 },
       6, 85, 75, 50, 50,  40, 10, 1,  250, 50, 50, 140,
       200, 35, 55, 10, 8, 180,  0, 0, 0, 0,  0, 0, 0, 0,  1, 1,
       { { "72h ", 412, 1 }, { "xsk ", 419, 1 }, { "xea ", 210, 1 }, { "ulc ", 373, 1 },
@@ -358,7 +409,7 @@ static const build_preset_t k_builds[17] = {
     // 16: Warlock - Apocalypse / Blood Boil Fire
     // Equipped: Bloodpact Shard, Ars Tor'Baalos, Unique Warlock Helm (419), Vipermagi, Arachnid Mesh, Magefist, Wraithstep, 2x SoJ, Mara's + Charms
     { 7, { 401, 398, 394, 380, 378, 379, 376, 386, 0 },
-      { 401, 398, 394, 380, 54 }, { 386, 149, 155, 376, 379 },
+      { 401, 398, 380, 54, 357 }, { 386, 149, 155, 376, 394 },
       8, 85, 0, 50, 50,  40, 10, 1,  350, 60, 60, 140,
       0, 0, 0, 0, 0, 0,  35, 0, 0, 0,  50, 0, 0, 0,  1, 1,
       { { "7di ", 414, 1 }, { "wae ", 409, 1 }, { "xsk ", 419, 1 }, { "xea ", 210, 1 },
@@ -502,6 +553,7 @@ static void attach_oskill_node(uint8_t *b, uint64_t unit, int skill_id, int leve
 
 // Verified 4-argument unit_align from dm_rift.c:1013-1016 (0 = hostile, non-zero = friendly ally/merc)
 static int is_friendly_unit(uint8_t *b, uint64_t u) {
+    if (gs(b, u, STAT_ALIGNMENT) == 2) return 1;
     uint64_t sl = rd64(u + 0x88);
     if (!sl || !(*(uint32_t *)(uintptr_t)(sl + 0x1c) & 0x80000000u)) return 0;
     for (int pass = 0; pass < 2; pass++) {
@@ -646,19 +698,7 @@ static void apply_hotbar_bindings(uint8_t *b, int bid) {
     uint8_t *map_tbl  = b + DA(0x2d13cbc);
     uint8_t *bind_tbl = b + DA(0x2d5f0c0);
 
-    // Clone a valid 28-byte bound-slot template (e.g. slot 0 Attack) so bytes +8..+27 carry valid flags
-    uint8_t tmpl[28];
-    memset(tmpl, 0, sizeof tmpl);
-    for (int s = 0; s < 12; s++) {
-        int32_t sid = -1, iid = -1;
-        memcpy(&sid, bind_tbl + (uint64_t)s * 28 + 0, 4);
-        memcpy(&iid, bind_tbl + (uint64_t)s * 28 + 4, 4);
-        if (sid >= 0 && iid == -1) {
-            memcpy(tmpl, bind_tbl + (uint64_t)s * 28, 28);
-            break;
-        }
-    }
-
+    // Write ONLY +0 (skill_id) and +4 (item_id = -1), preserving each slot's native +8..+27 metadata!
     int32_t no_item = -1;
     for (int f = 0; f < 5; f++) {
         uint32_t sl[2] = { k_def_norm[f], k_def_alt[f] };
@@ -677,12 +717,10 @@ static void apply_hotbar_bindings(uint8_t *b, int bid) {
                           p->hotbar2[f] > 0 ? (int32_t)p->hotbar2[f] : -1 };
         for (int k = 0; k < 2; k++) {
             if (sl[k] < 12) {
-                uint8_t entry[28];
-                memcpy(entry, tmpl, 28);
-                memcpy(entry + 0, &sk[k], 4);
-                memcpy(entry + 4, &no_item, 4);
-                memcpy(bind_tbl + (uint64_t)sl[k] * 28, entry, 28);
-                memcpy(bind_tbl + (uint64_t)(16 + sl[k]) * 28, entry, 28);
+                memcpy(bind_tbl + (uint64_t)sl[k] * 28 + 0, &sk[k], 4);
+                memcpy(bind_tbl + (uint64_t)sl[k] * 28 + 4, &no_item, 4);
+                memcpy(bind_tbl + (uint64_t)(16 + sl[k]) * 28 + 0, &sk[k], 4);
+                memcpy(bind_tbl + (uint64_t)(16 + sl[k]) * 28 + 4, &no_item, 4);
             }
         }
     }
@@ -809,7 +847,7 @@ static void reset_hotbar_bindings(uint8_t *b) {
                 break;
             }
         }
-        int32_t sk[2] = { (f == 0) ? 0 : -1, -1 };
+        int32_t sk[2] = { (f == 0) ? 0 : (f == 4 ? SKILL_INTERACT : -1), -1 };
         for (int k = 0; k < 2; k++) {
             if (sl[k] < 12) {
                 memcpy(bind_tbl + (uint64_t)sl[k] * 28 + 0, &sk[k], 4);
@@ -872,39 +910,131 @@ static void finish_revert_to_lv1(uint8_t *b, uint64_t G, uint64_t player) {
     LOG("modmenu: reverted hero (class %d) to clean Lv 1 (wiped %d bag items)", pcls, wiped);
 }
 
-// Write verified .d2s quest completion flags to a 96-byte quest buffer
+// Write verified .d2s quest flags: unlocks Act bosses + Hell + Kashya Merc, while keeping
+// Charsi Imbue, Larzuk Socket, Akara Respec & permanent-reward side quests open/claimable!
 static void set_unlock_quest_flags(uint8_t *f) {
     if (!f) return;
-    // Complete Act bosses (Andariel/Duriel/Mephisto/Diablo/Baal -> unlocks all Acts + Nightmare + Hell),
-    // Blood Raven (unlocks Kashya Mercenary), Cain, Den/Radament/Lam Esen/Golden Bird/Izual/Anya/Ancients
+    // Complete ONLY Act-progression gates (Blood Raven -> Kashya Merc, Cain, Act Bosses, Ancients, Baal -> Hell)
+    // Leaves Den of Evil (0x02), Radament (0x12), Lam Esen (0x22), Golden Bird (0x28), Izual (0x32), Anya (0x4a) OPEN!
     static const uint8_t k_done_offsets[] = {
-        0x00, 0x02, 0x04, 0x08, 0x0c, 0x0e, // Act 1 (Blood Raven = 0x04, Andariel = 0x0c)
-        0x10, 0x12, 0x1c, 0x1e,             // Act 2 (Radament = 0x12, Duriel = 0x1c)
-        0x20, 0x22, 0x28, 0x2c, 0x2e,       // Act 3 (Lam Esen = 0x22, Bird = 0x28, Meph = 0x2c)
-        0x30, 0x32, 0x34, 0x36,             // Act 4 (Izual = 0x32, Diablo = 0x34)
-        0x38, 0x4a, 0x4e, 0x50              // Act 5 (Anya = 0x4a, Ancients = 0x4e, Baal = 0x50)
+        0x00, 0x04, 0x08, 0x0c, 0x0e, // Act 1: Prologue, Blood Raven (Merc), Cain, Andariel, Act 2 gate
+        0x10, 0x1c, 0x1e,             // Act 2: Prologue, Duriel, Act 3 gate
+        0x20, 0x2c, 0x2e,             // Act 3: Prologue, Mephisto, Act 4 gate
+        0x30, 0x34, 0x36,             // Act 4: Prologue, Diablo, Act 5 gate
+        0x38, 0x4e, 0x50              // Act 5: Prologue, Ancients, Baal (unlocks NM/Hell)
     };
     for (unsigned i = 0; i < sizeof k_done_offsets; i++) {
         f[k_done_offsets[i]] |= 0x01;
     }
-    // Keep Larzuk Socket (0x46) & Akara Respec (0x52) ready to claim
+    // Keep Charsi Imbue (0x06), Larzuk Socket (0x46) & Akara Respec (0x52) ready to claim!
+    f[0x06] = (uint8_t)((f[0x06] & ~1u) | 2u);
     f[0x46] = (uint8_t)((f[0x46] & ~1u) | 2u);
     f[0x52] = (uint8_t)((f[0x52] & ~1u) | 2u);
 }
 
-// Unlock Hell difficulty, all 5 Acts, Kashya Mercenary, Larzuk & Akara Respec across all difficulties
+// Crash-safe waypoint unlock: validates D2R's 0x02 0x01 waypoint header before setting all 39 WP bits
+static int try_unlock_wp_buf(uint64_t ptr) {
+    if (ptr < 0x100000000ull || (ptr & 7u)) return 0;
+    uint8_t *w = (uint8_t *)(uintptr_t)ptr;
+    // Check direct 0x02 0x01 header (2-byte header followed by 5 bytes of 39 waypoint bits)
+    if (w[0] == 0x02 && w[1] == 0x01) {
+        w[2] = 0xFF; w[3] = 0xFF; w[4] = 0xFF; w[5] = 0xFF; w[6] = 0x7F;
+        return 1;
+    }
+    // Check 1-level wrapper pointer (like quest_flags q -> *(uint8_t **)q)
+    uint64_t inner = rd64(ptr);
+    if (inner >= 0x100000000ull && !(inner & 7u)) {
+        uint8_t *iw = (uint8_t *)(uintptr_t)inner;
+        if (iw[0] == 0x02 && iw[1] == 0x01) {
+            iw[2] = 0xFF; iw[3] = 0xFF; iw[4] = 0xFF; iw[5] = 0xFF; iw[6] = 0x7F;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Unlock Hell difficulty, all 5 Acts, Kashya Mercenary, waypoints & claimable rewards across all difficulties
 static void unlock_all_progression(uint8_t *b, uint64_t player) {
     uint64_t pd = rd64(player + 0x10);
     if (!pd) return;
+    int wp_ok = 0;
     for (unsigned diff = 0; diff < 3; diff++) {
         uint64_t qr = rd64(pd + 0x40 + 8 * (uint64_t)diff);
         uint8_t *f = qr ? (uint8_t *)(uintptr_t)rd64(qr) : NULL;
         if (f) set_unlock_quest_flags(f);
+        uint64_t wp = rd64(pd + 0x58 + 8 * (uint64_t)diff);
+        if (wp) wp_ok += try_unlock_wp_buf(wp);
     }
     uint64_t c = rd64((uint64_t)(uintptr_t)(b + DA(0x2d5ec18)));
     uint8_t *cf = c ? (uint8_t *)(uintptr_t)rd64(c) : NULL;
     if (cf) set_unlock_quest_flags(cf);
-    LOG("modmenu: unlocked Hell, all 5 Acts, Kashya Mercenary, Larzuk Socket & key quests");
+    LOG("modmenu: unlocked Hell, all 5 Acts, Kashya Merc, claimable rewards (wp_diffs=%d)", wp_ok);
+}
+
+// Incremental Full Map Reveal (Maphack) using verified dm_world.c:598-601 native room-reveal sequence
+static void step_full_map_reveal(uint8_t *b, uint64_t G, uint64_t player, uint32_t tq) {
+    uint64_t cpl = get_client_player(b, player);
+    if (!cpl) return;
+    uint64_t pp = rd64(cpl + 0x38);
+    uint64_t r1 = pp ? rd64(pp + 0x20) : 0;
+    uint64_t r2 = r1 ? rd64(r1 + 0x18) : 0;
+    uint64_t lv = r2 ? rd64(r2 + 0x90) : 0;
+    if (!lv) return;
+
+    int ver = (int)(*(volatile uint8_t *)(uintptr_t)(G + 0x106));
+    if (ver < 1 || ver > 3) return;
+
+    if (lv != g_mr_lv_seen) {
+        g_mr_lv_seen = lv;
+        g_mr_next_room = 0;
+        g_mr_start_tick = tq + 20;
+        return;
+    }
+    if (lv == g_mr_lv_done || tq < g_mr_start_tick) return;
+
+    uint32_t lvno = *(volatile uint32_t *)(uintptr_t)(lv + 0x1f8);
+    if (lvno == 1 || lvno == 40 || lvno == 75 || lvno == 103 || lvno == 109) {
+        g_mr_lv_done = lv;
+        return;
+    }
+
+    uint64_t map = rd64(lv + 0x1c8);
+    uint64_t cb = map ? rd64(map + 0x838) : 0;
+    if (!cb) return;
+
+    uint64_t r = g_mr_next_room ? g_mr_next_room : rd64(lv + 0x10);
+    int budget = 16;
+    while (r && budget-- > 0) {
+        ((void (*)(int, uint64_t))(uintptr_t)(b + DA(0x52dcc0)))(ver, r);
+        uint64_t ar = rd64(r + 0x58);
+        if (ar) ((void (*)(uint64_t))(uintptr_t)cb)(ar);
+        r = rd64(r + 0x48);
+    }
+    g_mr_next_room = r;
+    if (!r) {
+        g_mr_lv_done = lv;
+        LOG("modmenu: full map revealed for level %u", lvno);
+    }
+}
+
+// Re-ensure active preset/toggle oskills (Teleport / BO / BC) stay attached to both server & client player
+static void ensure_active_oskills(uint8_t *b, uint64_t player, int bid) {
+    int want_tp = atomic_load(&g_grant_tp) || (bid >= 1 && bid <= 16 && k_builds[bid].grant_tp);
+    int want_bo = atomic_load(&g_grant_bo) || (bid >= 1 && bid <= 16 && k_builds[bid].grant_bo);
+    if (!want_tp && !want_bo) return;
+    uint64_t cpl = get_client_player(b, player);
+    if (want_tp) {
+        attach_oskill_node(b, player, SKILL_TELEPORT, 1);
+        if (cpl) attach_oskill_node(b, cpl, SKILL_TELEPORT, 1);
+    }
+    if (want_bo) {
+        attach_oskill_node(b, player, SKILL_BATTLE_ORDERS, 6);
+        attach_oskill_node(b, player, SKILL_BATTLE_COMMAND, 6);
+        if (cpl) {
+            attach_oskill_node(b, cpl, SKILL_BATTLE_ORDERS, 6);
+            attach_oskill_node(b, cpl, SKILL_BATTLE_COMMAND, 6);
+        }
+    }
 }
 
 // Spawn, identify, pick up into inventory, and equip an item directly onto the hired mercenary (packet 0x5b)
@@ -1153,6 +1283,354 @@ static void drop_apply(uint8_t *b, int level) {
     }
 }
 
+
+// ==================== v6 AI SQUAD, FORMATION & MERC AURA ENGINE ====================
+
+static uint64_t find_server_unit(uint64_t G, int type, uint32_t id) {
+    for (int bucket = 0; bucket < 128; bucket++) {
+        for (uint64_t u = rd64(G + 0x2230 + (uint64_t)type * 0x400 + 8 * (uint64_t)bucket);
+             u; u = rd64(u + 0x158)) {
+            if (*(volatile uint32_t *)(uintptr_t)(u + 8) == id) return u;
+        }
+    }
+    return 0;
+}
+
+static uint64_t unit_level_ptr(uint64_t u) {
+    uint64_t pth = u ? rd64(u + 0x38) : 0;
+    uint64_t rm  = pth ? rd64(pth + 0x20) : 0;
+    uint64_t dr  = rm ? rd64(rm + 0x18) : 0;
+    return dr ? rd64(dr + 0x90) : 0;
+}
+
+static int unit_xy_pos(uint64_t u, int *ox, int *oy) {
+    uint64_t pth = u ? rd64(u + 0x38) : 0;
+    if (!pth) return 0;
+    int x = (int)(*(volatile uint16_t *)(uintptr_t)(pth + 2));
+    int y = (int)(*(volatile uint16_t *)(uintptr_t)(pth + 6));
+    if (!x && !y) return 0;
+    *ox = x;
+    *oy = y;
+    return 1;
+}
+
+// Verified from dm_autobuff.c:114 & 140: find/attach a skill node without spending skill points
+static uint64_t find_own_skill_node(uint64_t unit, int skill_id) {
+    if (!unit) return 0;
+    uint64_t sl = rd64(unit + 0x100);
+    for (uint64_t n = sl ? rd64(sl) : 0, k = 0; n && k < 512; n = rd64(n + 8), k++) {
+        uint64_t rec = rd64(n);
+        if (rec && *(int16_t *)(uintptr_t)rec == skill_id && *(int32_t *)(uintptr_t)(n + 0x44) == -1)
+            return n;
+    }
+    return 0;
+}
+
+static uint64_t ensure_skill_node_lv(uint8_t *b, uint64_t unit, int skill_id, int min_lv) {
+    if (!unit || skill_id <= 0) return 0;
+    uint64_t n = find_own_skill_node(unit, skill_id);
+    if (!n) n = ((uint64_t (*)(uint64_t, int))(uintptr_t)(b + DA(0x7bf010)))(unit, skill_id);
+    if (n && *(int32_t *)(uintptr_t)(n + 0x38) < min_lv) {
+        *(int32_t *)(uintptr_t)(n + 0x38) = min_lv;
+    }
+    return n;
+}
+
+// Verified from dm_autobuff.c:260-262: cast a skill on the server right-hand slot and immediately restore
+static int cast_squad_skill(uint8_t *b, uint64_t G, uint64_t player, int skill_id, int dx, int dy) {
+    int px = 0, py = 0;
+    if (!unit_xy_pos(player, &px, &py)) return 0;
+    uint64_t sl = rd64(player + 0x100);
+    if (!sl) return 0;
+    uint64_t node = ensure_skill_node_lv(b, player, skill_id, 20);
+    if (!node) return 0;
+
+    // Ensure enough Mana so the game never refuses or plays an out-of-mana voice line
+    int max_mp = gs(b, player, STAT_MAXMANA);
+    if (max_mp < (200 << 8)) { ss(b, player, STAT_MAXMANA, 200 << 8); max_mp = 200 << 8; }
+    if (gs(b, player, STAT_MANA) < (150 << 8)) ss(b, player, STAT_MANA, max_mp);
+
+    uint64_t old_r = rd64(sl + 0x10);
+    *(uint64_t *)(uintptr_t)(sl + 0x10) = node;
+    int rc = ((int (*)(uint64_t, uint64_t, int, int, int, uint64_t))(uintptr_t)(b + DA(0x6e77f0)))(
+        G, player, px + dx, py + dy, 1, node);
+    *(uint64_t *)(uintptr_t)(sl + 0x10) = old_r;
+    return rc;
+}
+
+static void queue_squad_summon(int mode, int stance, uint32_t tq) {
+    int spirit = (stance == 1) ? SKILL_HEART_OF_WOLVERINE : SKILL_OAK_SAGE;
+    int golem  = (stance == 2) ? SKILL_CLAY_GOLEM : SKILL_FIRE_GOLEM;
+    int n = 0;
+    // Core 4-Hero Squad: AI Assassin (Shadow Master), AI Amazon (Valkyrie), Bruiser Tank (Grizzly), Aura Spirit
+    g_sq_queue[n++] = SKILL_SHADOW_MASTER;
+    g_sq_queue[n++] = SKILL_VALKYRIE;
+    g_sq_queue[n++] = SKILL_GRIZZLY;
+    g_sq_queue[n++] = spirit;
+    if (mode == 2) {
+        // Full Pack / Zoo: add Golem + 3x Dire Wolves + 5x Ravens
+        g_sq_queue[n++] = golem;
+        g_sq_queue[n++] = SKILL_DIRE_WOLF;
+        g_sq_queue[n++] = SKILL_DIRE_WOLF;
+        g_sq_queue[n++] = SKILL_DIRE_WOLF;
+        g_sq_queue[n++] = SKILL_RAVEN;
+        g_sq_queue[n++] = SKILL_RAVEN;
+        g_sq_queue[n++] = SKILL_RAVEN;
+        g_sq_queue[n++] = SKILL_RAVEN;
+        g_sq_queue[n++] = SKILL_RAVEN;
+    }
+    g_sq_len = n;
+    g_sq_idx = 0;
+    g_sq_next_tick = tq;
+    g_sq_wait_start = tq;
+}
+
+static void floor_stat(uint8_t *b, uint64_t u, int st, int min_v) {
+    if (gs(b, u, st) < min_v) ss(b, u, st, min_v);
+}
+
+// Regroup Mercenary & all summoned squadmates into a formation ring around the player via 0x7cc530
+static int regroup_squad_around_player(uint8_t *b, uint64_t G, uint64_t player, int force_all, int max_dist) {
+    int px = 0, py = 0;
+    uint64_t plv = unit_level_ptr(player);
+    if (!plv || !unit_xy_pos(player, &px, &py)) return 0;
+
+    uint64_t pd  = rd64(player + 0x10);
+    uint64_t lst = pd ? rd64(pd + 0x98) : 0;
+    uint64_t arr = lst ? rd64(lst) : 0;
+    uint64_t T   = rd64((uint64_t)(uintptr_t)(b + DA(0x2d64a18) + (uint64_t)(*(volatile uint8_t *)(uintptr_t)(G + 0x106)) * 16));
+    uint32_t nt  = T ? *(volatile uint32_t *)(uintptr_t)(T + 0x1300) : 0;
+    if (!arr || nt == 0 || nt > 64) return 0;
+
+    static const int8_t k_ring[12][2] = {
+        { 3, 0 }, { -3, 0 }, { 0, 3 }, { 0, -3 },
+        { 3, 3 }, { -3, 3 }, { 3, -3 }, { -3, -3 },
+        { 5, 0 }, { -5, 0 }, { 0, 5 }, { 0, -5 }
+    };
+    int (*tp)(uint64_t, uint64_t, uint64_t, int, int, int, int) =
+        (int (*)(uint64_t, uint64_t, uint64_t, int, int, int, int))(uintptr_t)(b + DA(0x7cc530));
+
+    int moved = 0, slot = 0;
+    for (uint32_t ty = 1; ty < nt; ty++) {
+        int guard = 0;
+        for (uint64_t nd = rd64(arr + (uint64_t)ty * 0x20); nd && guard < 64; nd = rd64(nd + 0x18), guard++) {
+            uint32_t id = *(volatile uint32_t *)(uintptr_t)(nd + 4);
+            uint64_t u = find_server_unit(G, 1, id);
+            if (!u) continue;
+            uint32_t md = *(volatile uint32_t *)(uintptr_t)(u + 0xc);
+            if (md == 0 || md == 12) continue;
+            if (unit_level_ptr(u) != plv) continue;
+
+            int ux = 0, uy = 0;
+            if (!unit_xy_pos(u, &ux, &uy)) continue;
+            int dist = abs(ux - px) + abs(uy - py);
+            if (!force_all && dist <= max_dist) { slot++; continue; }
+
+            int tx = px + k_ring[slot % 12][0];
+            int ty_pos = py + k_ring[slot % 12][1];
+            int ok = tp(G, u, 0, tx, ty_pos, 0, 0);
+            if (!ok) ok = tp(G, u, 0, px, py, 0, 0);
+            if (ok) moved++;
+            slot++;
+        }
+    }
+    return moved;
+}
+
+// Scale all active squadmates & Mercenary according to Squad Power, Squad Stance, Merc Role, and Merc Party Aura
+static void pump_squad_stats_and_aura(uint8_t *b, uint64_t G, uint64_t player) {
+    int power  = atomic_load(&g_squad_power);
+    int stance = atomic_load(&g_squad_stance);
+    int mrole  = atomic_load(&g_merc_role);
+    int maura  = atomic_load(&g_merc_aura);
+
+    uint64_t pd  = rd64(player + 0x10);
+    uint64_t lst = pd ? rd64(pd + 0x98) : 0;
+    uint64_t arr = lst ? rd64(lst) : 0;
+    uint64_t T   = rd64((uint64_t)(uintptr_t)(b + DA(0x2d64a18) + (uint64_t)(*(volatile uint8_t *)(uintptr_t)(G + 0x106)) * 16));
+    uint32_t nt  = T ? *(volatile uint32_t *)(uintptr_t)(T + 0x1300) : 0;
+    if (!arr || nt == 0 || nt > 64) return;
+
+    static const int k_merc_auras[6] = {
+        0, SKILL_CONVICTION, SKILL_FANATICISM, SKILL_MEDITATION, SKILL_HOLY_FREEZE, SKILL_CONCENTRATION
+    };
+
+    for (uint32_t ty = 1; ty < nt; ty++) {
+        int guard = 0;
+        for (uint64_t nd = rd64(arr + (uint64_t)ty * 0x20); nd && guard < 64; nd = rd64(nd + 0x18), guard++) {
+            uint32_t id = *(volatile uint32_t *)(uintptr_t)(nd + 4);
+            uint64_t u = find_server_unit(G, 1, id);
+            if (!u) continue;
+            uint32_t md = *(volatile uint32_t *)(uintptr_t)(u + 0xc);
+            if (md == 0 || md == 12) continue;
+
+            if (power) {
+                int target_hp  = (stance == 2) ? (5500 << 8) : ((stance == 3) ? (4500 << 8) : (3500 << 8));
+                int target_res = (stance == 2 || stance == 3) ? 85 : 75;
+                int prev_max   = gs(b, u, STAT_MAXHP);
+                if (prev_max < target_hp) {
+                    ss(b, u, STAT_MAXHP, target_hp);
+                    ss(b, u, STAT_HP, target_hp);
+                }
+                floor_stat(b, u, STAT_FIRE_RES, target_res);
+                floor_stat(b, u, STAT_LTNG_RES, target_res);
+                floor_stat(b, u, STAT_COLD_RES, target_res);
+                floor_stat(b, u, STAT_POIS_RES, target_res);
+                floor_stat(b, u, STAT_ED_MIN, (stance == 1) ? 300 : 200);
+                floor_stat(b, u, STAT_ED_MAX, (stance == 1) ? 300 : 200);
+                floor_stat(b, u, STAT_CBF, 1);
+
+                if (stance == 1) { // Vanguard: fast & lethal
+                    floor_stat(b, u, STAT_FRW, 75);
+                    floor_stat(b, u, STAT_IAS, 65);
+                    floor_stat(b, u, STAT_CRUSHING_BLOW, 50);
+                    floor_stat(b, u, STAT_DEADLY_STRIKE, 50);
+                } else if (stance == 2) { // Bodyguard: tanky & regenerating
+                    floor_stat(b, u, STAT_DAMAGE_REDUCED, 50);
+                    floor_stat(b, u, STAT_HPREGEN, 60);
+                    floor_stat(b, u, STAT_FRW, 45);
+                } else if (stance == 3) { // Support: resilient & nimble
+                    floor_stat(b, u, STAT_HPREGEN, 40);
+                    floor_stat(b, u, STAT_FRW, 55);
+                } else { // Balanced
+                    floor_stat(b, u, STAT_FRW, 40);
+                    floor_stat(b, u, STAT_IAS, 35);
+                }
+            }
+
+            // Mercenary-specific role build & live party aura (pet type 7)
+            if (ty == 7) {
+                if (power) {
+                    if (mrole == 0) { // Boss Melter
+                        floor_stat(b, u, STAT_CRUSHING_BLOW, 85);
+                        floor_stat(b, u, STAT_DEADLY_STRIKE, 85);
+                        floor_stat(b, u, STAT_IAS, 85);
+                        floor_stat(b, u, STAT_LIFE_LEECH, 18);
+                    } else if (mrole == 1) { // CC Tank
+                        floor_stat(b, u, STAT_DAMAGE_REDUCED, 60);
+                        floor_stat(b, u, STAT_MAXHP, 6000 << 8);
+                        floor_stat(b, u, STAT_LIFE_LEECH, 25);
+                        floor_stat(b, u, STAT_FIRE_RES, 85);
+                        floor_stat(b, u, STAT_LTNG_RES, 85);
+                        floor_stat(b, u, STAT_COLD_RES, 85);
+                        floor_stat(b, u, STAT_POIS_RES, 85);
+                    } else { // Speed Clearer
+                        floor_stat(b, u, STAT_FRW, 100);
+                        floor_stat(b, u, STAT_IAS, 100);
+                        floor_stat(b, u, STAT_FCR, 100);
+                        floor_stat(b, u, STAT_ED_MIN, 350);
+                        floor_stat(b, u, STAT_ED_MAX, 350);
+                    }
+                }
+                if (maura != g_applied_merc_aura || u != g_applied_merc_unit) {
+                    for (int i = 1; i <= 5; i++) {
+                        ss_layer(b, u, STAT_ITEM_AURA, k_merc_auras[i], 0);
+                    }
+                    if (maura >= 1 && maura <= 5) {
+                        ss_layer(b, u, STAT_ITEM_AURA, k_merc_auras[maura], 18);
+                        LOG("modmenu: activated Lv 18 merc party aura skill %d", k_merc_auras[maura]);
+                    }
+                    g_applied_merc_aura = maura;
+                    g_applied_merc_unit = u;
+                }
+            }
+        }
+    }
+}
+
+
+// Spawn a friendly Boss / Monster ally (e.g. Uber Diablo 333, Baal 544, Mephisto 242, Andariel 156, Cows 391)
+static void spawn_friendly_boss_ally(uint8_t *b, uint64_t G, uint64_t player, int cls, int count) {
+    uint64_t pth = rd64(player + 0x38);
+    if (!pth) return;
+    uint64_t room = rd64(pth + 0x20);
+    if (!room) return;
+    int px = *(int32_t *)(uintptr_t)(pth + 0x02) & 0xffff;
+    int py = *(int32_t *)(uintptr_t)(pth + 0x06) & 0xffff;
+
+    for (int i = 0; i < count; i++) {
+        int32_t pos[2] = { px + 3 + (i % 3) * 2, py + 3 + (i / 3) * 2 };
+        uint64_t out_room = 0;
+        ((void (*)(uint64_t, uint64_t, int32_t *, int, int, uint64_t *, int, int))(uintptr_t)(b + DA(0x7160d0)))(
+            G, room, pos, 3, 0x400, &out_room, 4, 100);
+        if (!out_room) out_room = room;
+        uint64_t u = ((uint64_t (*)(uint64_t, uint64_t, int, int, int, int, int, int, int))(uintptr_t)(b + DA(0x7ce630)))(
+            G, out_room, 1, cls, pos[0], pos[1], 1, 0, 0x10);
+        if (!u) continue;
+
+        // Align to player side (2 = friendly) + mark minion/no-drop flags
+        ss(b, u, STAT_ALIGNMENT, 2);
+        *(uint32_t *)(uintptr_t)(u + 0x124) |= 0x80020000u;
+        floor_stat(b, u, STAT_FIRE_RES, 85);
+        floor_stat(b, u, STAT_LTNG_RES, 85);
+        floor_stat(b, u, STAT_COLD_RES, 85);
+        floor_stat(b, u, STAT_POIS_RES, 85);
+        floor_stat(b, u, STAT_FRW, 60);
+        floor_stat(b, u, STAT_IAS, 50);
+
+        uint32_t uid = *(volatile uint32_t *)(uintptr_t)(u + 8);
+        if (uid) {
+            if (g_boss_ally_n < 16) {
+                g_boss_allies[g_boss_ally_n++] = uid;
+            } else {
+                memmove(&g_boss_allies[0], &g_boss_allies[1], 15 * sizeof(uint32_t));
+                g_boss_allies[15] = uid;
+            }
+        }
+    }
+    LOG("modmenu: spawned %dx friendly boss/monster ally (cls %d)", count, cls);
+}
+
+// Regroup tracked Friendly Boss Allies alongside regular pets
+static int regroup_boss_allies(uint8_t *b, uint64_t G, uint64_t player, int force_all, int max_dist) {
+    if (g_boss_ally_n <= 0) return 0;
+    int px = 0, py = 0;
+    uint64_t plv = unit_level_ptr(player);
+    if (!plv || !unit_xy_pos(player, &px, &py)) return 0;
+
+    static const int8_t k_boss_ring[8][2] = {
+        { 4, 2 }, { -4, 2 }, { 4, -2 }, { -4, -2 }, { 2, 4 }, { -2, 4 }, { 2, -4 }, { -2, -4 }
+    };
+    int (*tp)(uint64_t, uint64_t, uint64_t, int, int, int, int) =
+        (int (*)(uint64_t, uint64_t, uint64_t, int, int, int, int))(uintptr_t)(b + DA(0x7cc530));
+
+    int moved = 0, write_i = 0;
+    for (int i = 0; i < g_boss_ally_n; i++) {
+        uint64_t u = find_server_unit(G, 1, g_boss_allies[i]);
+        if (!u) continue;
+        uint32_t md = *(volatile uint32_t *)(uintptr_t)(u + 0xc);
+        if (md == 0 || md == 12) continue;
+        g_boss_allies[write_i++] = g_boss_allies[i];
+
+        // Keep friendly alignment locked & apply squad stance/power
+        if (gs(b, u, STAT_ALIGNMENT) != 2) ss(b, u, STAT_ALIGNMENT, 2);
+        if (unit_level_ptr(u) != plv) continue;
+
+        int ux = 0, uy = 0;
+        if (!unit_xy_pos(u, &ux, &uy)) continue;
+        int dist = abs(ux - px) + abs(uy - py);
+        if (!force_all && dist <= max_dist) continue;
+
+        int tx = px + k_boss_ring[i & 7][0];
+        int ty = py + k_boss_ring[i & 7][1];
+        int ok = tp(G, u, 0, tx, ty, 0, 0);
+        if (!ok) ok = tp(G, u, 0, px, py, 0, 0);
+        if (ok) moved++;
+    }
+    g_boss_ally_n = write_i;
+    return moved;
+}
+
+// Walk Through Walls (No-Clip): clear path +0x64 collision mask (normally 0x1c09) on server + client player
+static void apply_no_clip(uint8_t *b, uint64_t player, int enable) {
+    uint32_t mask = enable ? 0u : 0x1c09u;
+    uint64_t spth = player ? rd64(player + 0x38) : 0;
+    if (spth) *(uint32_t *)(uintptr_t)(spth + 0x64) = mask;
+    uint64_t cpl = get_client_player(b, player);
+    uint64_t cpth = cpl ? rd64(cpl + 0x38) : 0;
+    if (cpth) *(uint32_t *)(uintptr_t)(cpth + 0x64) = mask;
+}
+
 void dm_modmenu_set(int key, int value) {
     switch (key) {
         case DM_MOD_GOD_MODE:     atomic_store(&g_god_mode, value != 0); break;
@@ -1175,6 +1653,30 @@ void dm_modmenu_set(int key, int value) {
             if (bv > 0) atomic_store(&g_pending_full_setup, bv);
             break;
         }
+        case DM_MOD_MAP_REVEAL:
+            atomic_store(&g_map_reveal, value != 0);
+            break;
+        case DM_MOD_SQUAD_STANCE:
+            atomic_store(&g_squad_stance, value < 0 ? 0 : (value > 3 ? 3 : value));
+            break;
+        case DM_MOD_SQUAD_POWER:
+            atomic_store(&g_squad_power, value != 0);
+            break;
+        case DM_MOD_SQUAD_REGROUP:
+            atomic_store(&g_squad_regroup, value != 0);
+            break;
+        case DM_MOD_MERC_ROLE:
+            atomic_store(&g_merc_role, value < 0 ? 0 : (value > 2 ? 2 : value));
+            break;
+        case DM_MOD_MERC_AURA:
+            atomic_store(&g_merc_aura, value < 0 ? 0 : (value > 5 ? 5 : value));
+            break;
+        case DM_MOD_NO_CLIP:
+            atomic_store(&g_no_clip, value != 0);
+            break;
+        case DM_MOD_CHAOS_MODE:
+            atomic_store(&g_chaos_mode, value != 0);
+            break;
         default: break;
     }
 }
@@ -1197,11 +1699,23 @@ int dm_modmenu_get(int key) {
         case DM_MOD_DIFF_LVL:     return atomic_load(&g_diff_lvl);
         case DM_MOD_PLAYER_CLASS: return atomic_load(&g_player_class);
         case DM_MOD_ACTIVE_BUILD: return atomic_load(&g_active_build);
+        case DM_MOD_MAP_REVEAL:    return atomic_load(&g_map_reveal);
+        case DM_MOD_SQUAD_STANCE:  return atomic_load(&g_squad_stance);
+        case DM_MOD_SQUAD_POWER:   return atomic_load(&g_squad_power);
+        case DM_MOD_SQUAD_REGROUP: return atomic_load(&g_squad_regroup);
+        case DM_MOD_MERC_ROLE:     return atomic_load(&g_merc_role);
+        case DM_MOD_MERC_AURA:     return atomic_load(&g_merc_aura);
+        case DM_MOD_NO_CLIP:       return atomic_load(&g_no_clip);
+        case DM_MOD_CHAOS_MODE:    return atomic_load(&g_chaos_mode);
         default: return 0;
     }
 }
 
 void dm_modmenu_action(int action) {
+    if (action >= DM_MOD_ACT_ALLY_BASE) {
+        atomic_store(&g_pending_ally_spawn, action - DM_MOD_ACT_ALLY_BASE);
+        return;
+    }
     if (action >= DM_MOD_ACT_SPAWN_BASE) {
         atomic_store(&g_pending_spawn, action - DM_MOD_ACT_SPAWN_BASE);
         return;
@@ -1223,7 +1737,11 @@ void dm_modmenu_action(int action) {
         case DM_MOD_ACT_REVERT_PRESET: atomic_store(&g_pending_revert, 1); break;
         case DM_MOD_ACT_UNLOCK_ALL:    atomic_store(&g_pending_unlock_all, 1); break;
         case DM_MOD_ACT_KIT_MERC:      atomic_store(&g_pending_kit_merc, 1); break;
-        case DM_MOD_ACT_DROP_SUNDER:   atomic_store(&g_pending_sunder, 1); break;
+        case DM_MOD_ACT_DROP_SUNDER:       atomic_store(&g_pending_sunder, 1); break;
+        case DM_MOD_ACT_SUMMON_HERO_SQUAD: atomic_store(&g_pending_squad_summon, 1); break;
+        case DM_MOD_ACT_SUMMON_FULL_PACK:  atomic_store(&g_pending_squad_summon, 2); break;
+        case DM_MOD_ACT_REGROUP_SQUAD:     atomic_store(&g_pending_squad_regroup, 1); break;
+        case DM_MOD_ACT_MONSTER_RIOT:      atomic_store(&g_pending_riot, 1); break;
         case DM_MOD_ACT_PACK_ENIGMA:
         case DM_MOD_ACT_PACK_SPIRIT:
         case DM_MOD_ACT_PACK_INSIGHT:
@@ -1248,6 +1766,14 @@ void dm_modmenu_action(int action) {
             atomic_store(&g_inf_dur, 0);
             atomic_store(&g_diff_lvl, 0);
             atomic_store(&g_active_build, 0);
+            atomic_store(&g_map_reveal, 0);
+            atomic_store(&g_squad_stance, 0);
+            atomic_store(&g_squad_power, 1);
+            atomic_store(&g_squad_regroup, 1);
+            atomic_store(&g_merc_role, 0);
+            atomic_store(&g_merc_aura, 0);
+            atomic_store(&g_no_clip, 0);
+            atomic_store(&g_chaos_mode, 0);
             break;
         default: break;
     }
@@ -1279,6 +1805,16 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
         g_revert_stage = 0;
         g_revert_tries = 0;
         g_merc_idx = -1;
+        g_mr_lv_seen = 0;
+        g_mr_lv_done = 0;
+        g_mr_next_room = 0;
+        g_sq_len = 0;
+        g_sq_idx = 0;
+        g_applied_merc_aura = -1;
+        g_applied_merc_unit = 0;
+        g_applied_no_clip = 0;
+        g_last_chaos_tick = 0;
+        g_boss_ally_n = 0;
         memset(g_scaled_ids, 0, sizeof g_scaled_ids);
         g_scaled_head = 0;
         g_scaled_diff_lvl = -1;
@@ -1410,9 +1946,90 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
 
     // 1a. Re-apply hotbar bindings after 15 ticks (after client receives all 0x3b skills & oskills)
     if (g_hb_build_id >= 1 && g_hb_build_id <= 16 && alive && tq >= g_hb_next_tick) {
+        ensure_active_oskills(b, player, g_hb_build_id);
         apply_hotbar_bindings(b, g_hb_build_id);
         g_hb_build_id = 0;
         LOG("modmenu: bound primary & secondary hotbar skills for build");
+    }
+
+    // 1a-2. Keep oskills (Teleport / BO / BC) synced on client player after gear equips / swaps
+    if (alive && (tq % 25 == 0)) {
+        ensure_active_oskills(b, player, want_build);
+    }
+
+    // 1a-2b. v6 AI Squad Summoner, Formation Regroup, Tactical Stance & Merc Aura
+    int sq_req = atomic_exchange(&g_pending_squad_summon, 0);
+    if (sq_req > 0 && alive) {
+        queue_squad_summon(sq_req, atomic_load(&g_squad_stance), tq);
+        LOG("modmenu: queued AI squad summon mode %d (%d summons)", sq_req, g_sq_len);
+    }
+    if (g_sq_idx < g_sq_len && alive && tq >= g_sq_next_tick) {
+        // Cast cleanly when standing (mode 1 or 5) so we never interrupt movement
+        if (pmode == 1 || pmode == 5) {
+            static const int8_t k_sq_off[8][2] = {
+                { 2, 0 }, { -2, 0 }, { 0, 2 }, { 0, -2 }, { 2, 2 }, { -2, 2 }, { 2, -2 }, { -2, -2 }
+            };
+            int sk = g_sq_queue[g_sq_idx];
+            cast_squad_skill(b, G, player, sk, k_sq_off[g_sq_idx & 7][0], k_sq_off[g_sq_idx & 7][1]);
+            g_sq_idx++;
+            g_sq_next_tick = tq + 10;
+            g_sq_wait_start = tq;
+            if (g_sq_idx >= g_sq_len) {
+                g_sq_len = 0;
+                g_sq_idx = 0;
+                pump_squad_stats_and_aura(b, G, player);
+                LOG("modmenu: finished summoning AI squad");
+            }
+        } else if (tq > g_sq_wait_start + 150) {
+            // Timeout if player kept running nonstop for 6s
+            g_sq_len = 0;
+            g_sq_idx = 0;
+        }
+    }
+    int ally_cls = atomic_exchange(&g_pending_ally_spawn, 0);
+    if (ally_cls > 0 && alive) {
+        int cnt = (ally_cls == 391) ? 3 : 1;
+        spawn_friendly_boss_ally(b, G, player, ally_cls, cnt);
+    }
+    if (atomic_exchange(&g_pending_squad_regroup, 0) && alive) {
+        int mv = regroup_squad_around_player(b, G, player, 1, 0);
+        mv += regroup_boss_allies(b, G, player, 1, 0);
+        LOG("modmenu: regrouped %d squadmates into formation", mv);
+    } else if (alive && atomic_load(&g_squad_regroup) && (tq % 15 == 0)) {
+        int max_d = (atomic_load(&g_squad_stance) == 2) ? 16 : 26;
+        regroup_squad_around_player(b, G, player, 0, max_d);
+        regroup_boss_allies(b, G, player, 0, max_d);
+    }
+
+    // 1a-2c. Walk Through Walls (No-Clip)
+    int want_noclip = atomic_load(&g_no_clip);
+    if (alive && want_noclip) {
+        apply_no_clip(b, player, 1);
+        g_applied_no_clip = 1;
+    } else if (g_applied_no_clip) {
+        apply_no_clip(b, player, 0);
+        g_applied_no_clip = 0;
+    }
+
+    // 1a-2d. Chaos Mode / 1-Tap Monster Riot (Lv 30 Confuse so enemies attack each other!)
+    int riot_req = atomic_exchange(&g_pending_riot, 0);
+    int chaos_on = atomic_load(&g_chaos_mode);
+    if (alive && (riot_req || (chaos_on && tq >= g_last_chaos_tick + 100 && pmode == 1))) {
+        ensure_skill_node_lv(b, player, SKILL_CONFUSE, 30);
+        cast_squad_skill(b, G, player, SKILL_CONFUSE, 0, 0);
+        g_last_chaos_tick = tq;
+        if (riot_req) LOG("modmenu: triggered Monster Riot (Lv 30 Confuse)");
+    }
+    if (alive && (tq % 20 == 0)) {
+        pump_squad_stats_and_aura(b, G, player);
+    }
+
+    // 1a-3. Full Map Reveal (Maphack) when toggled ON
+    if (alive && atomic_load(&g_map_reveal)) {
+        step_full_map_reveal(b, G, player, tq);
+    } else if (g_mr_lv_done) {
+        g_mr_lv_done = 0;
+        g_mr_next_room = 0;
     }
 
     // 1b. Step through auto-equip queue (1 item every 6 ticks so dm_item_equip cleanly equips each slot)
@@ -1426,6 +2043,7 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
         } else {
             int done_bid = g_eq_build_id;
             g_eq_build_id = 0;
+            ensure_active_oskills(b, player, done_bid);
             if (pcls == (int)k_builds[done_bid].cls) apply_hotbar_bindings(b, done_bid);
             atomic_store(&g_pending_heal, 1);
             LOG("modmenu: finished auto-equipping full build kit & finalized hotbar");
