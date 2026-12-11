@@ -81,6 +81,10 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     static native void nativePad(long buttons, int lx, int ly, int rx, int ry);
     static native void nativePadMode(int pad);
     static native void nativePadGlyph(int glyph);
+    static native void nativeModSet(int key, int val);
+    static native int nativeModGet(int key);
+    static native void nativeModAction(int action);
+    static native int nativeModInGame();
 
     private static WeakReference<DmActivity> current = new WeakReference<>(null);
     private static volatile int bootFailure;
@@ -98,6 +102,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     private CamSensor camSensor;
     private CamButtons camButtons;
     private CamThreats camThreats;
+    private ModMenuOverlay modMenuOverlay;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -403,6 +408,10 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         if (camButtons == null) {
             camThreats = new CamThreats(this); gameFrame.addView(camThreats, new FrameLayout.LayoutParams(-1, -1));
             camButtons = new CamButtons(this); gameFrame.addView(camButtons, new FrameLayout.LayoutParams(-1, -1)); }
+        if (modMenuOverlay == null) {
+            modMenuOverlay = new ModMenuOverlay(this);
+            gameFrame.addView(modMenuOverlay, new FrameLayout.LayoutParams(-1, -1));
+        }
         if (camButtons != null) camButtons.start();
         if (camThreats != null) camThreats.start();
         nativeFocus(3);
