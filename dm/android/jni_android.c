@@ -16,6 +16,7 @@
 #include "../host/dm_input.h"
 #include "../host/front.h"
 #include "../host/hle.h"
+#include "../host/dm_modmenu.h"
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <dirent.h>
@@ -477,4 +478,25 @@ JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeFocus(JNIEnv *env
         dm_lifecycle_post(&g_lifecycle, ev);
         __android_log_print(ANDROID_LOG_INFO, "dm-lifecycle", "UI posted event=%d", ev);
     }
+}
+
+// In-app Android Mod Menu JNI bridge (dm/host/dm_modmenu.c)
+JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeModSet(JNIEnv *env, jclass cls, jint key, jint val) {
+    (void)env; (void)cls;
+    dm_modmenu_set((int)key, (int)val);
+}
+
+JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeModGet(JNIEnv *env, jclass cls, jint key) {
+    (void)env; (void)cls;
+    return (jint)dm_modmenu_get((int)key);
+}
+
+JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeModAction(JNIEnv *env, jclass cls, jint action) {
+    (void)env; (void)cls;
+    dm_modmenu_action((int)action);
+}
+
+JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeModInGame(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jint)dm_modmenu_in_game();
 }
