@@ -15,7 +15,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 /**
- * In-app floating mod menu overlay v3 for D2R Mobile (non-root, no SYSTEM_ALERT_WINDOW required).
+ * In-app floating mod menu overlay v5 for D2R Mobile (non-root, no SYSTEM_ALERT_WINDOW required).
  * Renders a draggable "MOD" pill over the game surface and expands into a 5-tab Diablo-styled
  * control panel (Presets, Build, World, Loot, Combat) wired directly to dm/host/dm_modmenu.c via JNI.
  */
@@ -51,6 +51,10 @@ final class ModMenuOverlay extends FrameLayout {
     private static final int ACT_PACK_INFINITY = 14;
     private static final int ACT_PACK_RESPEC   = 15;
     private static final int ACT_DROP_UNIQUES  = 16;
+    private static final int ACT_REVERT_PRESET = 17;
+    private static final int ACT_UNLOCK_ALL    = 18;
+    private static final int ACT_KIT_MERC      = 19;
+    private static final int ACT_DROP_SUNDER   = 20;
     private static final int ACT_WARP_BASE     = 100;
     private static final int ACT_DROP_BUILD    = 500;
     private static final int ACT_SPAWN_BASE    = 1000;
@@ -234,7 +238,7 @@ final class ModMenuOverlay extends FrameLayout {
         header.setPadding(0, 0, 0, dp(6));
 
         TextView title = new TextView(ctx);
-        title.setText("D2R MOD MENU v3");
+        title.setText("D2R MOD MENU v5");
         title.setTextColor(0xFFF0CE82);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -300,21 +304,31 @@ final class ModMenuOverlay extends FrameLayout {
         activeRow.addView(activeBuildBanner, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
 
         clearBuildBtn = new TextView(ctx);
-        clearBuildBtn.setText("Clear");
+        clearBuildBtn.setText("Revert Lv 1");
         clearBuildBtn.setTextColor(0xFFFF9B8A);
         clearBuildBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         clearBuildBtn.setTypeface(Typeface.DEFAULT_BOLD);
         clearBuildBtn.setPadding(dp(8), dp(3), dp(8), dp(3));
         clearBuildBtn.setBackground(makeBox(0xFF331B19, 0xFF7D3428, dp(6), dp(1)));
         clearBuildBtn.setOnClickListener(v -> {
+            if (DmActivity.nativeModInGame() == 0) {
+                DmActivity.nativeModSet(KEY_ACTIVE_BUILD, 0);
+                refresh();
+                return;
+            }
+            DmActivity.nativeModAction(ACT_REVERT_PRESET);
             DmActivity.nativeModSet(KEY_ACTIVE_BUILD, 0);
             refresh();
-            Toast.makeText(getContext(), "Cleared active build preset", Toast.LENGTH_SHORT).show();
+            Toast.makeText(getContext(), "Reverting to Lv 1, unequipping & wiping bag...", Toast.LENGTH_SHORT).show();
         });
         activeRow.addView(clearBuildBtn);
         presetsTab.addView(activeRow, rowLp());
 
         // 8-Class selector (2 rows of 4)
+        presetsTab.addView(makeButtonPair(ctx,
+                "Kit Out Merc (Lv 85)", ACT_KIT_MERC, "Equipping Lv 85 endgame gear on Merc! (Hire from Kashya if none)",
+                "+ Sunder Charm", ACT_DROP_SUNDER, "Added matching Sunder Charm to inventory!"), rowLp());
+
         presetsTab.addView(makeSectionLabel("SELECT CLASS (AUTO-DETECTS YOUR HERO)"));
         for (int r = 0; r < 2; r++) {
             LinearLayout crow = new LinearLayout(ctx);
@@ -385,6 +399,10 @@ final class ModMenuOverlay extends FrameLayout {
 
         // ==================== TAB 2: WORLD ====================
         LinearLayout worldTab = makeTabBody(ctx);
+        worldTab.addView(makeSectionLabel("PROGRESSION UNLOCK"));
+        worldTab.addView(makeActionBtn("Unlock Hell + All Acts & Kashya Merc", ACT_UNLOCK_ALL,
+                "Unlocked Hell, All 5 Acts, Kashya Merc & Larzuk Socket!"), rowLp());
+
         worldTab.addView(makeSectionLabel("DIFFICULTY TUNER"));
         diffBtn = addCycleRow(worldTab, "Monster HP", () -> {
             int cur = DmActivity.nativeModGet(KEY_DIFF_LVL);
@@ -585,17 +603,14 @@ final class ModMenuOverlay extends FrameLayout {
             stTv.setPadding(0, 0, 0, dp(6));
             card.addView(stTv);
 
-            // Action row: 1-tap APPLY PRESET + optional Drop Gear
-            LinearLayout btnRow = new LinearLayout(ctx);
-            btnRow.setOrientation(LinearLayout.HORIZONTAL);
-
+            // Full-width toggle button: Tap 1 = Apply Full Lv 85 Build | Tap 2 = Revert to Lv 1 & Wipe Bag
             TextView applyBtn = new TextView(ctx);
-            applyBtn.setText(isActive ? "ACTIVE (TAP TO OFF)" : "APPLY PRESET");
+            applyBtn.setText(isActive ? "ACTIVE — TAP TO REVERT LV 1" : "APPLY FULL PRESET (LV 85)");
             applyBtn.setTextColor(Color.WHITE);
             applyBtn.setTypeface(Typeface.DEFAULT_BOLD);
             applyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
             applyBtn.setGravity(Gravity.CENTER);
-            applyBtn.setPadding(dp(6), dp(7), dp(6), dp(7));
+            applyBtn.setPadding(dp(8), dp(8), dp(8), dp(8));
             applyBtn.setBackground(makeBox(
                     isActive ? 0xFF2D6A36 : 0xFF8C2318,
                     isActive ? 0xFF9DF2A8 : 0xFFE8B95B,
@@ -606,22 +621,23 @@ final class ModMenuOverlay extends FrameLayout {
                     return;
                 }
                 int cur = DmActivity.nativeModGet(KEY_ACTIVE_BUILD);
-                int next = (cur == b.id) ? 0 : b.id;
-                DmActivity.nativeModSet(KEY_ACTIVE_BUILD, next);
-                refresh();
-                Toast.makeText(getContext(),
-                        next == 0 ? ("Cleared " + b.name) : ("Applied " + b.name + " (skills & gear stats active!)"),
-                        Toast.LENGTH_SHORT).show();
+                if (cur == b.id) {
+                    DmActivity.nativeModAction(ACT_REVERT_PRESET);
+                    DmActivity.nativeModSet(KEY_ACTIVE_BUILD, 0);
+                    refresh();
+                    Toast.makeText(getContext(),
+                            "Reverting " + b.name + " to Lv 1 & wiping gear...",
+                            Toast.LENGTH_SHORT).show();
+                } else {
+                    DmActivity.nativeModSet(KEY_ACTIVE_BUILD, b.id);
+                    refresh();
+                    Toast.makeText(getContext(),
+                            "Applied " + b.name + " (Lv 85, Skills, Hotbar & Full Gear!)",
+                            Toast.LENGTH_SHORT).show();
+                }
             });
-            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.4f);
-            alp.rightMargin = dp(4);
-            btnRow.addView(applyBtn, alp);
-
-            TextView dropBtnLocal = makeActionBtn("Drop Gear", ACT_DROP_BUILD + b.id,
-                    "Dropped ilvl-99 uniques for " + b.name);
-            btnRow.addView(dropBtnLocal, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
-
-            card.addView(btnRow);
+            card.addView(applyBtn, new LinearLayout.LayoutParams(
+                    LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
             LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                     LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
