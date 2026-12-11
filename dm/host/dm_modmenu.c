@@ -2,7 +2,11 @@
 // Runs inside the host's server tick (diag.c) using verified DA() offsets so it
 // works on both Switch 1.0.34.0 and 1.0.35.0 game binaries.
 #include "dm_modmenu.h"
+#if defined(__has_include) && __has_include("dm_port.h")
 #include "dm_port.h"
+#else
+#define DA(x) (x)
+#endif
 #include "hle.h"
 #include <stdatomic.h>
 #include <stdint.h>
