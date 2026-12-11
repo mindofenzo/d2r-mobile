@@ -1,4 +1,4 @@
-// In-app Android Mod Menu v4 backend for D2R Mobile.
+// In-app Android Mod Menu v4.2 backend for D2R Mobile.
 // Runs on the server tick (dm_modmenu_server_tick called from diag.c) and exposes
 // thread-safe atomic controls called from JNI (jni_android.c).
 //
@@ -125,6 +125,7 @@ static _Atomic int g_pending_pack       = 0;
 static _Atomic int g_pending_warp       = 0;
 static _Atomic int g_pending_spawn      = 0;
 static _Atomic int g_pending_drop_build = 0;
+static _Atomic int g_pending_full_setup = 0;
 
 // Delta tracking so toggling modifiers or switching builds cleanly restores original stats
 static int g_applied_xp_pct     = -1;
@@ -143,6 +144,8 @@ static uint32_t g_rng_state     = 0x5A17D27Bu;
 static int g_eq_build_id = 0;
 static int g_eq_idx      = 0;
 static uint32_t g_eq_next_tick = 0;
+static int g_hb_build_id = 0;
+static uint32_t g_hb_next_tick = 0;
 
 // Drop-rate table backup (mirrors dm_custom.c's TreasureClassEx & ItemRatio scaling)
 enum { TC_REC = 0x1e8, IR_REC = 0x44 };
@@ -170,6 +173,8 @@ typedef struct {
 typedef struct {
     int8_t cls;          // 0=Ama, 1=Sor, 2=Nec, 3=Pal, 4=Bar, 5=Dru, 6=Asn, 7=Wlk
     int16_t skills[9];   // 0-terminated core skills + synergies (upgraded to 20 via real 0x3b)
+    int16_t hotbar[5];   // Primary hotbar: { A, B, X, Y, R } (ZR kept free for Town Portal)
+    int16_t hotbar2[5];  // Secondary (ZL / II) hotbar: { ZL+A, ZL+B, ZL+X, ZL+Y, ZL+R }
     int16_t all_sk, fcr, ias, frw, fhr;
     int16_t all_res, max_res, cbf;
     int16_t mana_reg, hp_pct, mp_pct, mf;
@@ -184,11 +189,12 @@ typedef struct {
 #define CHARMS_KIT { "cm1 ", 381, 0 }, { "cm2 ", 400, 0 }, { "cm3 ", 359, 0 }
 
 static const build_preset_t k_builds[17] = {
-    { -1, {0}, 0,0,0,0,0, 0,0,0, 0,0,0,0, 0,0,0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0, {{0,0,0}} },
+    { -1, {0}, {0,0,0,0,0}, {0,0,0,0,0}, 0,0,0,0,0, 0,0,0, 0,0,0,0, 0,0,0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0, {{0,0,0}} },
 
     // 1: Amazon - Lightning Javazon
     // Equipped: Titan's Revenge, Stormshield, Griffon's Eye, Arkaine's Valor, Razortail, Dracul's, War Travs, Raven Frost, SoJ, Highlord's + Charms
     { 0, { 35, 24, 34, 14, 20, 33, 32, 0 },
+      { 35, 24, 34, 54, 32 }, { 20, 149, 155, 28, 54 },
       6, 45, 75, 45, 50,  40, 10, 1,  200, 50, 40, 100,
       0, 0, 0, 8, 8, 0,  0, 15, 0, 0,  0, 45, 0, 0,  1, 1,
       { { "ama ", 281, 1 }, { "uit ", 253, 1 }, { "ci3 ", 336, 1 }, { "upl ", 251, 1 },
@@ -198,6 +204,7 @@ static const build_preset_t k_builds[17] = {
     // 2: Amazon - Multishot / Strafe Bowazon
     // Equipped: Windforce (2H), Andariel's Visage, Tyrael's Might, Razortail, Dracul's, War Travs, Raven Frost, Raven Frost, Highlord's + Charms
     { 0, { 12, 26, 22, 9, 23, 33, 32, 0 },
+      { 12, 26, 22, 54, 32 }, { 28, 149, 155, 32, 54 },
       4, 0, 95, 65, 50,  40, 10, 1,  150, 50, 40, 80,
       300, 35, 60, 10, 8, 200,  0, 0, 0, 0,  0, 0, 0, 0,  1, 1,
       { { "6lw ", 266, 1 }, { "usk ", 345, 1 }, { "uar ", 311, 1 }, { "zvb ", 243, 1 },
@@ -207,6 +214,7 @@ static const build_preset_t k_builds[17] = {
     // 3: Sorceress - Blizzard Sorceress
     // Equipped: Death's Fathom, Lidless Wall, Nightwing's Veil, Ormus' Robes, Arachnid Mesh, Magefist, War Travs, 2x SoJ, Mara's + Charms
     { 1, { 59, 45, 55, 39, 65, 42, 40, 54, 0 },
+      { 59, 45, 55, 54, 42 }, { 40, 149, 155, 43, 54 },
       6, 65, 0, 45, 50,  40, 10, 1,  250, 50, 50, 150,
       0, 0, 0, 0, 0, 0,  0, 0, 25, 0,  0, 0, 45, 0,  0, 1,
       { { "obf ", 354, 1 }, { "xsh ", 230, 1 }, { "uhm ", 343, 1 }, { "uui ", 358, 1 },
@@ -216,6 +224,7 @@ static const build_preset_t k_builds[17] = {
     // 4: Sorceress - ES Nova Sorceress
     // Equipped: Oculus, Lidless Wall, Griffon's Eye, Vipermagi, Arachnid Mesh, Magefist, Sandstorm Trek, 2x SoJ, Mara's + Charms
     { 1, { 48, 42, 63, 43, 58, 37, 54, 0 },
+      { 48, 42, 43, 54, 58 }, { 58, 149, 155, 42, 54 },
       6, 65, 0, 45, 50,  40, 10, 1,  450, 40, 100, 120,
       0, 0, 0, 0, 0, 0,  0, 15, 0, 0,  0, 55, 0, 0,  0, 1,
       { { "oba ", 284, 1 }, { "xsh ", 230, 1 }, { "ci3 ", 336, 1 }, { "xea ", 210, 1 },
@@ -225,6 +234,7 @@ static const build_preset_t k_builds[17] = {
     // 5: Necromancer - Summoner (Fishymancer)
     // Equipped: Arm of King Leoric, Homunculus, Shako, Vipermagi, Arachnid Mesh, Magefist, Marrowwalk, 2x SoJ, Mara's + Charms
     { 2, { 70, 69, 74, 66, 75, 89, 87, 68, 0 },
+      { 74, 66, 70, 54, 87 }, { 75, 149, 155, 68, 54 },
       8, 85, 0, 50, 50,  40, 10, 1,  250, 50, 50, 150,
       0, 0, 0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  1, 1,
       { { "9bw ", 141, 1 }, { "nea ", 280, 1 }, { "uap ", 248, 1 }, { "xea ", 210, 1 },
@@ -234,6 +244,7 @@ static const build_preset_t k_builds[17] = {
     // 6: Necromancer - Poison Nova Necro
     // Equipped: Death's Web, Homunculus, Shako, Vipermagi, Arachnid Mesh, Magefist, Sandstorm Trek, 2x SoJ, Mara's + Charms
     { 2, { 92, 83, 73, 91, 74, 75, 68, 0 },
+      { 92, 91, 74, 54, 75 }, { 68, 149, 155, 83, 54 },
       6, 85, 0, 50, 50,  40, 10, 1,  250, 50, 50, 120,
       0, 0, 0, 0, 0, 0,  0, 0, 0, 30,  0, 0, 0, 45,  1, 1,
       { { "7gw ", 299, 1 }, { "nea ", 280, 1 }, { "uap ", 248, 1 }, { "xea ", 210, 1 },
@@ -243,6 +254,7 @@ static const build_preset_t k_builds[17] = {
     // 7: Paladin - Blessed Hammer (Hammerdin)
     // Equipped: Wizardspike, Herald of Zakarum, Shako, Vipermagi, Arachnid Mesh, Magefist, War Travs, 2x SoJ, Mara's + Charms
     { 3, { 112, 113, 115, 108, 117, 0 },
+      { 112, 113, 115, 54, 117 }, { 117, 149, 155, 101, 54 },
       8, 65, 0, 50, 50,  40, 15, 1,  250, 60, 60, 150,
       0, 0, 0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  1, 1,
       { { "7dg ", 262, 1 }, { "pa9 ", 285, 1 }, { "uap ", 248, 1 }, { "xea ", 210, 1 },
@@ -252,6 +264,7 @@ static const build_preset_t k_builds[17] = {
     // 8: Paladin - FoH / Smiter Hybrid
     // Equipped: Astreon's Iron Ward, Herald of Zakarum, Shako, Vipermagi, Arachnid Mesh, Dracul's, Gore Rider, Raven Frost, SoJ, Mara's + Charms
     { 3, { 121, 101, 123, 117, 97, 122, 0 },
+      { 121, 101, 97, 54, 123 }, { 122, 149, 155, 117, 54 },
       6, 85, 60, 50, 50,  40, 15, 1,  250, 60, 60, 120,
       150, 60, 40, 10, 0, 150,  0, 15, 0, 0,  0, 30, 0, 0,  1, 1,
       { { "7ws ", 380, 1 }, { "pa9 ", 285, 1 }, { "uap ", 248, 1 }, { "xea ", 210, 1 },
@@ -261,6 +274,7 @@ static const build_preset_t k_builds[17] = {
     // 9: Barbarian - War Cry (Singer Barb)
     // Equipped: Wizardspike, Lidless Wall, Arreat's Face, Vipermagi, Arachnid Mesh, Magefist, War Travs, 2x SoJ, Mara's + Charms
     { 4, { 154, 146, 137, 130, 149, 155, 142, 153, 0 },
+      { 154, 146, 142, 54, 130 }, { 137, 149, 155, 142, 54 },
       8, 65, 0, 50, 50,  40, 10, 1,  450, 50, 80, 180,
       0, 0, 0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  1, 0,
       { { "7dg ", 262, 1 }, { "xsh ", 230, 1 }, { "baa ", 279, 1 }, { "xea ", 210, 1 },
@@ -270,6 +284,7 @@ static const build_preset_t k_builds[17] = {
     // 10: Barbarian - Whirlwind / Berserk Barb
     // Equipped: Azurewrath, Stormshield, Arreat's Face, Arkaine's Valor, Verdungo's, Dracul's, Gore Rider, Raven Frost, SoJ, Highlord's + Charms
     { 4, { 151, 127, 152, 149, 155, 145, 153, 142, 0 },
+      { 151, 152, 142, 54, 149 }, { 152, 149, 155, 142, 54 },
       4, 0, 85, 60, 50,  40, 10, 1,  150, 50, 40, 100,
       350, 55, 70, 12, 10, 200,  0, 0, 0, 0,  0, 0, 0, 0,  1, 0,
       { { "7cr ", 301, 1 }, { "uit ", 253, 1 }, { "baa ", 279, 1 }, { "upl ", 251, 1 },
@@ -279,6 +294,7 @@ static const build_preset_t k_builds[17] = {
     // 11: Druid - Wind Druid (Tornado / Hurricane)
     // Equipped: Wizardspike, Lidless Wall, Jalal's Mane, Vipermagi, Arachnid Mesh, Magefist, War Travs, 2x SoJ, Mara's + Charms
     { 5, { 245, 250, 235, 240, 226, 247, 0 },
+      { 245, 250, 235, 54, 247 }, { 226, 149, 155, 240, 54 },
       8, 65, 0, 50, 50,  40, 10, 1,  250, 60, 60, 140,
       0, 0, 0, 0, 0, 0,  0, 0, 20, 0,  0, 0, 30, 0,  1, 1,
       { { "7dg ", 262, 1 }, { "xsh ", 230, 1 }, { "dra ", 287, 1 }, { "xea ", 210, 1 },
@@ -288,6 +304,7 @@ static const build_preset_t k_builds[17] = {
     // 12: Druid - Fire Druid (Fissure / Armageddon)
     // Equipped: Wizardspike, Lidless Wall, Ravenlore, Vipermagi, Arachnid Mesh, Magefist, War Travs, 2x SoJ, Mara's + Charms
     { 5, { 234, 249, 244, 229, 225, 226, 247, 0 },
+      { 234, 249, 244, 54, 229 }, { 226, 149, 155, 247, 225 },
       8, 65, 0, 50, 50,  40, 10, 1,  250, 60, 60, 120,
       0, 0, 0, 0, 0, 0,  30, 0, 0, 0,  45, 0, 0, 0,  1, 1,
       { { "7dg ", 262, 1 }, { "xsh ", 230, 1 }, { "dre ", 350, 1 }, { "xea ", 210, 1 },
@@ -297,6 +314,7 @@ static const build_preset_t k_builds[17] = {
     // 13: Assassin - Lightning Trapsin
     // Equipped: Bartuc's, Stormshield, Griffon's Eye, Vipermagi, Arachnid Mesh, Magefist, War Travs, 2x SoJ, Mara's + Charms
     { 6, { 271, 276, 261, 256, 267, 273, 264, 263, 0 },
+      { 271, 276, 256, 54, 273 }, { 267, 149, 155, 264, 54 },
       8, 65, 65, 60, 50,  40, 10, 1,  250, 50, 50, 140,
       0, 0, 0, 0, 0, 0,  0, 15, 0, 0,  0, 45, 0, 0,  1, 1,
       { { "9tw ", 286, 1 }, { "uit ", 253, 1 }, { "ci3 ", 336, 1 }, { "xea ", 210, 1 },
@@ -306,6 +324,7 @@ static const build_preset_t k_builds[17] = {
     // 14: Assassin - Phoenix Strike (Mosaic Style)
     // Equipped: Bartuc's, Stormshield, Griffon's Eye, Arkaine's Valor, Arachnid Mesh, Dracul's, Gore Rider, Raven Frost, SoJ, Mara's + Charms
     { 6, { 280, 269, 274, 259, 255, 267, 263, 264, 0 },
+      { 280, 269, 274, 255, 54 }, { 259, 149, 155, 267, 264 },
       6, 45, 95, 60, 50,  40, 10, 1,  200, 50, 50, 120,
       180, 50, 40, 12, 10, 180,  30, 30, 30, 0,  40, 40, 40, 0,  1, 1,
       { { "9tw ", 286, 1 }, { "uit ", 253, 1 }, { "ci3 ", 336, 1 }, { "upl ", 251, 1 },
@@ -315,6 +334,7 @@ static const build_preset_t k_builds[17] = {
     // 15: Warlock - Echoing Strike / Hex Purge
     // Equipped: Dreadfang (2H), Unique Warlock Helm (419), Vipermagi, Arachnid Mesh, Magefist, Wraithstep, Raven Frost, SoJ, Mara's + Charms
     { 7, { 388, 389, 392, 385, 386, 384, 374, 377, 390 },
+      { 388, 389, 392, 390, 386 }, { 385, 149, 155, 377, 54 },
       6, 85, 75, 50, 50,  40, 10, 1,  250, 50, 50, 140,
       200, 35, 55, 10, 8, 180,  0, 0, 0, 0,  0, 0, 0, 0,  1, 1,
       { { "72h ", 412, 1 }, { "xsk ", 419, 1 }, { "xea ", 210, 1 }, { "ulc ", 373, 1 },
@@ -324,6 +344,7 @@ static const build_preset_t k_builds[17] = {
     // 16: Warlock - Apocalypse / Blood Boil Fire
     // Equipped: Bloodpact Shard, Ars Tor'Baalos, Unique Warlock Helm (419), Vipermagi, Arachnid Mesh, Magefist, Wraithstep, 2x SoJ, Mara's + Charms
     { 7, { 401, 398, 394, 380, 378, 379, 376, 386, 0 },
+      { 401, 398, 394, 380, 54 }, { 386, 149, 155, 376, 379 },
       8, 85, 0, 50, 50,  40, 10, 1,  350, 60, 60, 140,
       0, 0, 0, 0, 0, 0,  35, 0, 0, 0,  50, 0, 0, 0,  1, 1,
       { { "7di ", 414, 1 }, { "wae ", 409, 1 }, { "xsk ", 419, 1 }, { "xea ", 210, 1 },
@@ -458,6 +479,7 @@ static void attach_oskill_node(uint8_t *b, uint64_t unit, int skill_id, int leve
     }
     if (!found && level > 0) {
         found = ((uint64_t (*)(uint64_t, int))(uintptr_t)(b + DA(0x7bf010)))(unit, skill_id);
+        if (found) *(int32_t *)(uintptr_t)(found + 0x44) = -1;
     }
     if (found && *(int32_t *)(uintptr_t)(found + 0x38) < level) {
         *(int32_t *)(uintptr_t)(found + 0x38) = level;
@@ -554,7 +576,7 @@ static uint64_t spawn_item_ilvl(uint8_t *b, uint64_t G, uint64_t player, const c
 // Spawn, identify, pick up into inventory (0x16), and optionally auto-equip (dm_item_equip)
 static void give_and_equip_item(uint8_t *b, uint64_t G, uint64_t player, const gear_item_t *g) {
     if (!g || !g->code) return;
-    uint64_t it = spawn_item_ilvl(b, G, player, g->code, 7, 99, g->urow);
+    uint64_t it = spawn_item_ilvl(b, G, player, g->code, 7, 110, g->urow);
     if (!it) return;
 
     // 1. Identify immediately so it is wearable right away
@@ -597,6 +619,61 @@ static void spawn_monster_near(uint8_t *b, uint64_t G, uint64_t player, int cls,
     }
 }
 
+// Bind primary (A/B/X/Y/R) and secondary (ZL + A/B/X/Y/R) skills directly into
+// the game's controller/touch hotbar binding table (b + DA(0x2d5f0c0), 28 bytes/slot),
+// looking up each face button's exact normal/alt slot from b + DA(0x2d13cbc).
+// Leaves ZR untouched so Free Town Portal stays active.
+static void apply_hotbar_bindings(uint8_t *b, int bid) {
+    if (!b || bid < 1 || bid > 16) return;
+    const build_preset_t *p = &k_builds[bid];
+    static const uint32_t k_face_lg[5]   = { 0x2000u, 0x1000u, 0x8000u, 0x4000u, 0x0200u }; // A, B, X, Y, R
+    static const uint32_t k_def_norm[5]  = { 0u, 1u, 3u, 2u, 4u };
+    static const uint32_t k_def_alt[5]   = { 6u, 7u, 9u, 8u, 10u };
+    uint8_t *map_tbl  = b + DA(0x2d13cbc);
+    uint8_t *bind_tbl = b + DA(0x2d5f0c0);
+
+    // Clone a valid 28-byte bound-slot template (e.g. slot 0 Attack) so bytes +8..+27 carry valid flags
+    uint8_t tmpl[28];
+    memset(tmpl, 0, sizeof tmpl);
+    for (int s = 0; s < 12; s++) {
+        int32_t sid = -1, iid = -1;
+        memcpy(&sid, bind_tbl + (uint64_t)s * 28 + 0, 4);
+        memcpy(&iid, bind_tbl + (uint64_t)s * 28 + 4, 4);
+        if (sid >= 0 && iid == -1) {
+            memcpy(tmpl, bind_tbl + (uint64_t)s * 28, 28);
+            break;
+        }
+    }
+
+    int32_t no_item = -1;
+    for (int f = 0; f < 5; f++) {
+        uint32_t sl[2] = { k_def_norm[f], k_def_alt[f] };
+        for (int i = 0; i < 6; i++) {
+            uint32_t lg = 0;
+            memcpy(&lg, map_tbl + 12 * i, 4);
+            if (lg == k_face_lg[f]) {
+                uint32_t nm = 0, al = 0;
+                memcpy(&nm, map_tbl + 12 * i + 4, 4);
+                memcpy(&al, map_tbl + 12 * i + 8, 4);
+                if (nm < 6 && al >= 6 && al < 12) { sl[0] = nm; sl[1] = al; }
+                break;
+            }
+        }
+        int32_t sk[2] = { p->hotbar[f] > 0 ? (int32_t)p->hotbar[f] : -1,
+                          p->hotbar2[f] > 0 ? (int32_t)p->hotbar2[f] : -1 };
+        for (int k = 0; k < 2; k++) {
+            if (sl[k] < 12) {
+                uint8_t entry[28];
+                memcpy(entry, tmpl, 28);
+                memcpy(entry + 0, &sk[k], 4);
+                memcpy(entry + 4, &no_item, 4);
+                memcpy(bind_tbl + (uint64_t)sl[k] * 28, entry, 28);
+                memcpy(bind_tbl + (uint64_t)(16 + sl[k]) * 28, entry, 28);
+            }
+        }
+    }
+}
+
 static void ensure_endgame_floor(uint8_t *b, uint64_t player) {
     if (gs(b, player, STAT_LEVEL) < 85) {
         ss(b, player, STAT_LEVEL, 85);
@@ -610,12 +687,12 @@ static void ensure_endgame_floor(uint8_t *b, uint64_t player) {
     if (gs(b, player, STAT_MAXMANA) < (600 << 8)) ss(b, player, STAT_MAXMANA, 600 << 8);
 }
 
-static void apply_build_stats(uint8_t *b, uint64_t G, uint64_t player, int bid, int sign) {
+static void apply_build_stats(uint8_t *b, uint64_t G, uint64_t player, int bid, int sign, int do_full) {
     if (!player || bid < 1 || bid > 16) return;
     const build_preset_t *p = &k_builds[bid];
     int pcls = (int)(*(volatile uint32_t *)(uintptr_t)(player + 4));
 
-    if (sign > 0) {
+    if (sign > 0 && do_full) {
         ensure_endgame_floor(b, player);
 
         // Learn every prerequisite (Lv 1) + core/synergy skill (Lv 20) via REAL 0x3b packets!
@@ -805,7 +882,12 @@ void dm_modmenu_set(int key, int value) {
         case DM_MOD_CRIT_MODE:    atomic_store(&g_crit_mode, value != 0); break;
         case DM_MOD_INF_DUR:      atomic_store(&g_inf_dur, value != 0); break;
         case DM_MOD_DIFF_LVL:     atomic_store(&g_diff_lvl, value < 0 ? 0 : (value > 3 ? 3 : value)); break;
-        case DM_MOD_ACTIVE_BUILD: atomic_store(&g_active_build, value < 0 ? 0 : (value > 16 ? 16 : value)); break;
+        case DM_MOD_ACTIVE_BUILD: {
+            int bv = value < 0 ? 0 : (value > 16 ? 16 : value);
+            atomic_store(&g_active_build, bv);
+            if (bv > 0) atomic_store(&g_pending_full_setup, bv);
+            break;
+        }
         default: break;
     }
 }
@@ -902,6 +984,7 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
         g_applied_build = 0;
         g_eq_build_id = 0;
         g_eq_idx = 0;
+        g_hb_build_id = 0;
         memset(g_scaled_ids, 0, sizeof g_scaled_ids);
         g_scaled_head = 0;
         g_scaled_diff_lvl = -1;
@@ -915,24 +998,39 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
     uint32_t pmode = *(volatile uint32_t *)(uintptr_t)(player + 0xc);
     int alive = (pmode != 0 && pmode != 17 && gs(b, player, STAT_HP) > 0);
 
-    // 1. One-tap FULL BUILD Preset: Lv 85 + real 0x3b skills + stat overlay + auto-equip 10-slot kit & charms
+    // 1. Build Preset: separate one-shot APPLY PRESET setup from Quick-Restart stat/hotbar restore
     int want_build = atomic_load(&g_active_build);
-    if (want_build != g_applied_build) {
-        if (g_applied_build > 0) apply_build_stats(b, G, player, g_applied_build, -1);
-        g_eq_build_id = 0;
-        g_eq_idx = 0;
+    int full_req   = atomic_exchange(&g_pending_full_setup, 0);
+    if (want_build != g_applied_build || (full_req > 0 && full_req == want_build)) {
+        if (g_applied_build > 0) apply_build_stats(b, G, player, g_applied_build, -1, 0);
         if (want_build > 0) {
-            apply_build_stats(b, G, player, want_build, +1);
-            if (alive) atomic_store(&g_pending_heal, 1);
-            // Queue the full 10-slot gear + 3 charms auto-equip sequence (1 item every 6 ticks)
+            int do_full = (full_req == want_build);
+            apply_build_stats(b, G, player, want_build, +1, do_full);
+            if (alive && do_full) atomic_store(&g_pending_heal, 1);
             if (pcls == (int)k_builds[want_build].cls) {
-                g_eq_build_id = want_build;
-                g_eq_idx = 0;
-                g_eq_next_tick = tq + 4;
+                apply_hotbar_bindings(b, want_build);
+                g_hb_build_id = want_build;
+                g_hb_next_tick = tq + 15;
+                if (do_full) {
+                    g_eq_build_id = want_build;
+                    g_eq_idx = 0;
+                    g_eq_next_tick = tq + 4;
+                }
             }
-            LOG("modmenu: applied FULL build preset #%d (class %d)", want_build, pcls);
+            LOG("modmenu: %s build preset #%d (class %d)", do_full ? "applied FULL" : "restored overlay+hotbar for", want_build, pcls);
+        } else {
+            g_eq_build_id = 0;
+            g_eq_idx = 0;
+            g_hb_build_id = 0;
         }
         g_applied_build = want_build;
+    }
+
+    // 1a. Re-apply hotbar bindings after 15 ticks (after client receives all 0x3b skills & oskills)
+    if (g_hb_build_id >= 1 && g_hb_build_id <= 16 && alive && tq >= g_hb_next_tick) {
+        apply_hotbar_bindings(b, g_hb_build_id);
+        g_hb_build_id = 0;
+        LOG("modmenu: bound primary & secondary hotbar skills for build");
     }
 
     // 1b. Step through auto-equip queue (1 item every 6 ticks so dm_item_equip cleanly equips each slot)
@@ -944,9 +1042,11 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
             g_eq_idx++;
             g_eq_next_tick = tq + 6;
         } else {
+            int done_bid = g_eq_build_id;
             g_eq_build_id = 0;
+            if (pcls == (int)k_builds[done_bid].cls) apply_hotbar_bindings(b, done_bid);
             atomic_store(&g_pending_heal, 1);
-            LOG("modmenu: finished auto-equipping full build kit");
+            LOG("modmenu: finished auto-equipping full build kit & finalized hotbar");
         }
     }
 
@@ -1005,7 +1105,7 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
             int idx = (int)(next_rng(tq + (uint32_t)i * 7919u) % 48u);
             while (idx == picked[0] || idx == picked[1]) idx = (idx + 1) % 48;
             picked[i] = idx;
-            spawn_item_ilvl(b, G, player, k_random_uniques[idx], 7, 99, -1);
+            spawn_item_ilvl(b, G, player, k_random_uniques[idx], 7, 110, -1);
         }
     }
 
