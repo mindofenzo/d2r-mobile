@@ -15,9 +15,9 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 /**
- * In-app floating mod menu overlay v5 for D2R Mobile (non-root, no SYSTEM_ALERT_WINDOW required).
+ * In-app floating mod menu overlay v6.1 for D2R Mobile (non-root, no SYSTEM_ALERT_WINDOW required).
  * Renders a draggable "MOD" pill over the game surface and expands into a 5-tab Diablo-styled
- * control panel (Presets, Build, World, Loot, Combat) wired directly to dm/host/dm_modmenu.c via JNI.
+ * control panel (Presets, Squad, Hero, Loot, World) wired directly to dm/host/dm_modmenu.c via JNI.
  */
 final class ModMenuOverlay extends FrameLayout {
     // Toggle / selector keys (must match dm/host/dm_modmenu.h)
@@ -37,6 +37,14 @@ final class ModMenuOverlay extends FrameLayout {
     private static final int KEY_DIFF_LVL     = 13;
     private static final int KEY_PLAYER_CLASS = 14;
     private static final int KEY_ACTIVE_BUILD = 15;
+    private static final int KEY_MAP_REVEAL    = 16;
+    private static final int KEY_SQUAD_STANCE  = 17;
+    private static final int KEY_SQUAD_POWER   = 18;
+    private static final int KEY_SQUAD_REGROUP = 19;
+    private static final int KEY_MERC_ROLE     = 20;
+    private static final int KEY_MERC_AURA     = 21;
+    private static final int KEY_NO_CLIP       = 22;
+    private static final int KEY_CHAOS_MODE    = 23;
 
     // One-shot action IDs (must match dm/host/dm_modmenu.h)
     private static final int ACT_STAT_PTS      = 1;
@@ -54,8 +62,12 @@ final class ModMenuOverlay extends FrameLayout {
     private static final int ACT_REVERT_PRESET = 17;
     private static final int ACT_UNLOCK_ALL    = 18;
     private static final int ACT_KIT_MERC      = 19;
-    private static final int ACT_DROP_SUNDER   = 20;
-    private static final int ACT_WARP_BASE     = 100;
+    private static final int ACT_DROP_SUNDER       = 20;
+    private static final int ACT_SUMMON_HERO_SQUAD = 21;
+    private static final int ACT_SUMMON_FULL_PACK  = 22;
+    private static final int ACT_REGROUP_SQUAD     = 23;
+    private static final int ACT_MONSTER_RIOT      = 24;
+    private static final int ACT_WARP_BASE         = 100;
     private static final int ACT_DROP_BUILD    = 500;
     private static final int ACT_SPAWN_BASE    = 1000;
 
@@ -65,6 +77,9 @@ final class ModMenuOverlay extends FrameLayout {
     private static final String[] SPEED_LABELS   = { "1x", "1.5x", "2x", "3x" };
     private static final String[] DROP_LABELS    = { "Off", "5x", "10x", "25x", "100x" };
     private static final String[] DIFF_LABELS    = { "Normal 1x", "Story 0.5x", "Heroic 2x", "Brutal 4x" };
+    private static final String[] STANCE_LABELS  = { "Balanced", "Vanguard", "Bodyguard", "Support" };
+    private static final String[] MROLE_LABELS   = { "Boss Melter", "CC Tank", "Speed Clear" };
+    private static final String[] MAURA_LABELS   = { "Off", "Conviction", "Fanaticism", "Meditation", "Holy Freeze", "Concentrate" };
 
     private static final String[] CLASS_SHORT = { "AMA", "SOR", "NEC", "PAL", "BAR", "DRU", "ASN", "WLK" };
     private static final String[] CLASS_FULL  = {
@@ -191,8 +206,9 @@ final class ModMenuOverlay extends FrameLayout {
     private boolean userPickedClass = false;
 
     // Stateful control buttons refreshed from native state
-    private final TextView tpBtn, boBtn, allSkillsBtn, speedBtn;
-    private final TextView diffBtn;
+    private final TextView squadStanceBtn, squadPowerBtn, squadRegroupBtn, mercRoleBtn, mercAuraBtn;
+    private final TextView tpBtn, boBtn, allSkillsBtn, speedBtn, noClipBtn;
+    private final TextView diffBtn, mapRevealBtn, chaosBtn;
     private final TextView xpBtn, goldBtn, dropBtn, durBtn;
     private final TextView godBtn, manaBtn, resBtn, critBtn, ohkBtn;
 
@@ -238,7 +254,7 @@ final class ModMenuOverlay extends FrameLayout {
         header.setPadding(0, 0, 0, dp(6));
 
         TextView title = new TextView(ctx);
-        title.setText("D2R MOD MENU v5");
+        title.setText("D2R MOD MENU v6.1");
         title.setTextColor(0xFFF0CE82);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -266,7 +282,7 @@ final class ModMenuOverlay extends FrameLayout {
         LinearLayout tabBar = new LinearLayout(ctx);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
         tabBar.setPadding(0, 0, 0, dp(6));
-        String[] tabNames = { "PRESETS", "BUILD", "WORLD", "LOOT", "COMBAT" };
+        String[] tabNames = { "PRESETS", "SQUAD", "HERO", "LOOT", "WORLD" };
         for (int i = 0; i < 5; i++) {
             final int idx = i;
             TextView tb = new TextView(ctx);
@@ -324,10 +340,9 @@ final class ModMenuOverlay extends FrameLayout {
         activeRow.addView(clearBuildBtn);
         presetsTab.addView(activeRow, rowLp());
 
-        // 8-Class selector (2 rows of 4)
-        presetsTab.addView(makeButtonPair(ctx,
-                "Kit Out Merc (Lv 85)", ACT_KIT_MERC, "Equipping Lv 85 endgame gear on Merc! (Hire from Kashya if none)",
-                "+ Sunder Charm", ACT_DROP_SUNDER, "Added matching Sunder Charm to inventory!"), rowLp());
+        // Build-matched Sunder Charm right next to active preset
+        presetsTab.addView(makeActionBtn("+ Add Matching Sunder Charm", ACT_DROP_SUNDER,
+                "Added matching Sunder Charm to inventory!"), rowLp());
 
         presetsTab.addView(makeSectionLabel("SELECT CLASS (AUTO-DETECTS YOUR HERO)"));
         for (int r = 0; r < 2; r++) {
@@ -361,12 +376,75 @@ final class ModMenuOverlay extends FrameLayout {
         tabBodies[0] = presetsTab;
         tabContainer.addView(presetsTab);
 
-        // ==================== TAB 1: BUILD ====================
-        LinearLayout buildTab = makeTabBody(ctx);
-        buildTab.addView(makeSectionLabel("BUILD ENABLERS"));
-        tpBtn = addToggleRow(buildTab, "Teleport (Any Class)", KEY_GRANT_TP);
-        boBtn = addToggleRow(buildTab, "Battle Orders (CtA)", KEY_GRANT_BO);
-        allSkillsBtn = addCycleRow(buildTab, "+All Skills", () -> {
+        // ==================== TAB 1: SQUAD ====================
+        LinearLayout squadTab = makeTabBody(ctx);
+        squadTab.addView(makeSectionLabel("AI PARTY SUMMONER (WORKS ON ANY CLASS)"));
+        TextView sqHint = new TextView(ctx);
+        sqHint.setText("Summons Lv 20 cross-class AI allies without using your hotbar slots. Stand still ~2s while casting.");
+        sqHint.setTextColor(0xFFB5A592);
+        sqHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        sqHint.setPadding(0, 0, 0, dp(4));
+        squadTab.addView(sqHint);
+
+        squadTab.addView(makeButtonPair(ctx,
+                "Call Hero Squad", ACT_SUMMON_HERO_SQUAD,
+                "Summoning AI Hero Squad (Shadow Master, Valkyrie, Grizzly & Spirit)!",
+                "Call Full Pack (Zoo)", ACT_SUMMON_FULL_PACK,
+                "Summoning Full Pack (Hero Squad + 3x Dire Wolves, 5x Ravens & Golem)!"), rowLp());
+        TextView regroupNowBtn = makeActionBtn("Regroup Squad Formation", ACT_REGROUP_SQUAD,
+                "Snapped Merc & all squadmates into formation around you!");
+        regroupNowBtn.setBackground(makeBox(0xFF282218, 0xFFE8B95B, dp(8), dp(1)));
+        squadTab.addView(regroupNowBtn, rowLp());
+
+        squadTab.addView(makeSectionLabel("RECRUIT FRIENDLY BOSSES TO SQUAD"));
+        squadTab.addView(makeButtonPair(ctx,
+                "Ally: Uber Diablo", ACT_ALLY_BASE + 333, "Recruited Friendly Uber Diablo to your squad!",
+                "Ally: Baal", ACT_ALLY_BASE + 544, "Recruited Friendly Baal to your squad!"), rowLp());
+        squadTab.addView(makeButtonPair(ctx,
+                "Ally: Mephisto", ACT_ALLY_BASE + 242, "Recruited Friendly Mephisto to your squad!",
+                "Ally: Andariel", ACT_ALLY_BASE + 156, "Recruited Friendly Andariel to your squad!"), rowLp());
+        squadTab.addView(makeActionBtn("Ally: 3x Hell Cow Guard", ACT_ALLY_BASE + 391,
+                "Recruited 3 Friendly Hell Cows to your squad!"), rowLp());
+
+        squadTab.addView(makeSectionLabel("SQUAD TACTICS & FORMATION"));
+        squadStanceBtn = addCycleRow(squadTab, "Squad Stance", () -> {
+            int cur = DmActivity.nativeModGet(KEY_SQUAD_STANCE);
+            DmActivity.nativeModSet(KEY_SQUAD_STANCE, (cur + 1) % STANCE_LABELS.length);
+            refresh();
+        });
+        squadPowerBtn   = addToggleRow(squadTab, "Lv 85 Hell Squad Power", KEY_SQUAD_POWER);
+        squadRegroupBtn = addToggleRow(squadTab, "Auto-Regroup Stuck Allies", KEY_SQUAD_REGROUP);
+
+        squadTab.addView(makeSectionLabel("MERCENARY BUILD & PARTY AURA"));
+        mercRoleBtn = addCycleRow(squadTab, "Merc Role Build", () -> {
+            int cur = DmActivity.nativeModGet(KEY_MERC_ROLE);
+            DmActivity.nativeModSet(KEY_MERC_ROLE, (cur + 1) % MROLE_LABELS.length);
+            refresh();
+        });
+        mercAuraBtn = addCycleRow(squadTab, "Merc Party Aura", () -> {
+            int cur = DmActivity.nativeModGet(KEY_MERC_AURA);
+            DmActivity.nativeModSet(KEY_MERC_AURA, (cur + 1) % MAURA_LABELS.length);
+            refresh();
+        });
+        squadTab.addView(makeActionBtn("Equip Merc Gear (Lv 85 Uniques)", ACT_KIT_MERC,
+                "Equipping Lv 85 endgame gear on Merc! (Hire from Kashya if none)"), rowLp());
+        tabBodies[1] = squadTab;
+        tabContainer.addView(squadTab);
+
+        // ==================== TAB 2: HERO ====================
+        LinearLayout heroTab = makeTabBody(ctx);
+        heroTab.addView(makeSectionLabel("SURVIVABILITY & POWER"));
+        godBtn  = addToggleRow(heroTab, "God Mode (HP + Squad)", KEY_GOD_MODE);
+        manaBtn = addToggleRow(heroTab, "Infinite Mana", KEY_INF_MANA);
+        resBtn  = addToggleRow(heroTab, "Max All Resists", KEY_MAX_RES);
+        critBtn = addToggleRow(heroTab, "100% Crit (CB + DS)", KEY_CRIT_MODE);
+        ohkBtn  = addToggleRow(heroTab, "1-Hit Kill Monsters", KEY_ONE_HIT);
+
+        heroTab.addView(makeSectionLabel("SKILLS & MOBILITY"));
+        noClipBtn = addToggleRow(heroTab, "Walk Through Walls (No-Clip)", KEY_NO_CLIP);
+        tpBtn = addToggleRow(heroTab, "Teleport (Any Class)", KEY_GRANT_TP);
+        boBtn = addToggleRow(heroTab, "Battle Orders (CtA)", KEY_GRANT_BO);
+        allSkillsBtn = addCycleRow(heroTab, "+All Skills", () -> {
             int cur = DmActivity.nativeModGet(KEY_ALL_SKILLS);
             int next = ALL_SKILLS_VALUES[0];
             for (int i = 0; i < ALL_SKILLS_VALUES.length; i++) {
@@ -378,30 +456,84 @@ final class ModMenuOverlay extends FrameLayout {
             DmActivity.nativeModSet(KEY_ALL_SKILLS, next);
             refresh();
         });
-        speedBtn = addCycleRow(buildTab, "Speed (Move/Atk/Cast)", () -> {
+        speedBtn = addCycleRow(heroTab, "Speed (Move/Atk/Cast)", () -> {
             int cur = DmActivity.nativeModGet(KEY_SPEED_LVL);
             DmActivity.nativeModSet(KEY_SPEED_LVL, (cur + 1) % SPEED_LABELS.length);
             refresh();
         });
 
-        buildTab.addView(makeSectionLabel("STARTER RUNES & RANDOM UNIQUES"));
-        buildTab.addView(makeButtonPair(ctx,
+        heroTab.addView(makeSectionLabel("QUICK POINTS & RECOVERY"));
+        heroTab.addView(makeButtonPair(ctx,
+                "+10 Stat Pts", ACT_STAT_PTS, "Added +10 Stat Points",
+                "+5 Skill Pts", ACT_SKILL_PTS, "Added +5 Skill Points"), rowLp());
+        TextView healBtn = makeActionBtn("Full Heal", ACT_FULL_HEAL, "Restored HP / Mana / Stamina");
+        TextView resetBtn = makeActionBtn("Reset All Mods", ACT_RESET_ALL, "All mods reset to default");
+        resetBtn.setTextColor(0xFFFF9B8A);
+        LinearLayout recRow = new LinearLayout(ctx);
+        recRow.setOrientation(LinearLayout.HORIZONTAL);
+        recRow.addView(healBtn, halfWidthLp(dp(4)));
+        recRow.addView(resetBtn, halfWidthLp(0));
+        heroTab.addView(recRow, rowLp());
+        tabBodies[2] = heroTab;
+        tabContainer.addView(heroTab);
+
+        // ==================== TAB 3: LOOT ====================
+        LinearLayout lootTab = makeTabBody(ctx);
+        lootTab.addView(makeSectionLabel("RATES & QOL"));
+        xpBtn = addCycleRow(lootTab, "XP Multiplier", () -> {
+            int cur = DmActivity.nativeModGet(KEY_XP_MUL);
+            int next = XP_VALUES[0];
+            for (int i = 0; i < XP_VALUES.length; i++) {
+                if (XP_VALUES[i] == cur) { next = XP_VALUES[(i + 1) % XP_VALUES.length]; break; }
+            }
+            DmActivity.nativeModSet(KEY_XP_MUL, next);
+            refresh();
+        });
+        goldBtn = addCycleRow(lootTab, "Gold Drops", () -> {
+            int cur = DmActivity.nativeModGet(KEY_GOLD_MUL);
+            int next = GOLD_VALUES[0];
+            for (int i = 0; i < GOLD_VALUES.length; i++) {
+                if (GOLD_VALUES[i] == cur) { next = GOLD_VALUES[(i + 1) % GOLD_VALUES.length]; break; }
+            }
+            DmActivity.nativeModSet(KEY_GOLD_MUL, next);
+            refresh();
+        });
+        dropBtn = addCycleRow(lootTab, "Drop Rate & MF", () -> {
+            int cur = DmActivity.nativeModGet(KEY_DROP_LVL);
+            DmActivity.nativeModSet(KEY_DROP_LVL, (cur + 1) % DROP_LABELS.length);
+            refresh();
+        });
+        durBtn = addToggleRow(lootTab, "Auto-Repair Gear", KEY_INF_DUR);
+
+        lootTab.addView(makeSectionLabel("BAG & INSTANT LOOT"));
+        lootTab.addView(makeButtonPair(ctx,
+                "Identify All", ACT_IDENT_ALL, "Identified all items in bag",
+                "+100k Gold", ACT_GOLD_100K, "Added +100,000 Gold"), rowLp());
+        lootTab.addView(makeButtonPair(ctx,
+                "Respec Token", ACT_PACK_RESPEC, "Dropped Token of Absolution",
+                "3x Random Uniques", ACT_DROP_UNIQUES, "Dropped 3 random ilvl-110 uniques!"), rowLp());
+
+        lootTab.addView(makeSectionLabel("RUNEWORD PACKS"));
+        lootTab.addView(makeButtonPair(ctx,
                 "Enigma Runes", ACT_PACK_ENIGMA, "Dropped Jah + Ith + Ber",
                 "Spirit Runes", ACT_PACK_SPIRIT, "Dropped Tal + Thul + Ort + Amn"), rowLp());
-        buildTab.addView(makeButtonPair(ctx,
+        lootTab.addView(makeButtonPair(ctx,
                 "Insight Runes", ACT_PACK_INSIGHT, "Dropped Ral + Tir + Tal + Sol",
                 "Infinity Runes", ACT_PACK_INFINITY, "Dropped Ber + Mal + Ber + Ist"), rowLp());
-        buildTab.addView(makeButtonPair(ctx,
-                "Respec Token", ACT_PACK_RESPEC, "Dropped Token of Absolution",
-                "3x Random Uniques", ACT_DROP_UNIQUES, "Dropped 3 random ilvl-99 uniques!"), rowLp());
-        tabBodies[1] = buildTab;
-        tabContainer.addView(buildTab);
+        tabBodies[3] = lootTab;
+        tabContainer.addView(lootTab);
 
-        // ==================== TAB 2: WORLD ====================
+        // ==================== TAB 4: WORLD ====================
         LinearLayout worldTab = makeTabBody(ctx);
-        worldTab.addView(makeSectionLabel("PROGRESSION UNLOCK"));
-        worldTab.addView(makeActionBtn("Unlock Hell + All Acts & Kashya Merc", ACT_UNLOCK_ALL,
-                "Unlocked Hell, All 5 Acts, Kashya Merc & Larzuk Socket!"), rowLp());
+        worldTab.addView(makeSectionLabel("PROGRESSION & MAP"));
+        mapRevealBtn = addToggleRow(worldTab, "Full Map Reveal (Maphack)", KEY_MAP_REVEAL);
+        worldTab.addView(makeActionBtn("Unlock Hell + Acts, WPs & Merc", ACT_UNLOCK_ALL,
+                "Unlocked Hell, All 5 Acts, Waypoints & Kashya Merc (reward quests kept open!)"), rowLp());
+
+        worldTab.addView(makeSectionLabel("CHAOS & ENEMY AI"));
+        chaosBtn = addToggleRow(worldTab, "Chaos Mode (Enemies Fight)", KEY_CHAOS_MODE);
+        worldTab.addView(makeActionBtn("Trigger Monster Riot (Confuse)", ACT_MONSTER_RIOT,
+                "Cast Lv 30 Confuse — enemies are turning on each other!"), rowLp());
 
         worldTab.addView(makeSectionLabel("DIFFICULTY TUNER"));
         diffBtn = addCycleRow(worldTab, "Monster HP", () -> {
@@ -438,67 +570,8 @@ final class ModMenuOverlay extends FrameLayout {
         worldTab.addView(makeButtonPair(ctx,
                 "Baal", ACT_SPAWN_BASE + 544, "Spawned Baal",
                 "Uber Diablo", ACT_SPAWN_BASE + 333, "Spawned Diablo Clone"), rowLp());
-        tabBodies[2] = worldTab;
+        tabBodies[4] = worldTab;
         tabContainer.addView(worldTab);
-
-        // ==================== TAB 3: LOOT ====================
-        LinearLayout lootTab = makeTabBody(ctx);
-        lootTab.addView(makeSectionLabel("PROGRESSION & QOL"));
-        xpBtn = addCycleRow(lootTab, "XP Multiplier", () -> {
-            int cur = DmActivity.nativeModGet(KEY_XP_MUL);
-            int next = XP_VALUES[0];
-            for (int i = 0; i < XP_VALUES.length; i++) {
-                if (XP_VALUES[i] == cur) { next = XP_VALUES[(i + 1) % XP_VALUES.length]; break; }
-            }
-            DmActivity.nativeModSet(KEY_XP_MUL, next);
-            refresh();
-        });
-        goldBtn = addCycleRow(lootTab, "Gold Drops", () -> {
-            int cur = DmActivity.nativeModGet(KEY_GOLD_MUL);
-            int next = GOLD_VALUES[0];
-            for (int i = 0; i < GOLD_VALUES.length; i++) {
-                if (GOLD_VALUES[i] == cur) { next = GOLD_VALUES[(i + 1) % GOLD_VALUES.length]; break; }
-            }
-            DmActivity.nativeModSet(KEY_GOLD_MUL, next);
-            refresh();
-        });
-        dropBtn = addCycleRow(lootTab, "Drop Rate & MF", () -> {
-            int cur = DmActivity.nativeModGet(KEY_DROP_LVL);
-            DmActivity.nativeModSet(KEY_DROP_LVL, (cur + 1) % DROP_LABELS.length);
-            refresh();
-        });
-        durBtn = addToggleRow(lootTab, "Auto-Repair Gear", KEY_INF_DUR);
-
-        lootTab.addView(makeSectionLabel("INSTANT ACTIONS"));
-        lootTab.addView(makeButtonPair(ctx,
-                "Identify All", ACT_IDENT_ALL, "Identified all items in bag",
-                "+100k Gold", ACT_GOLD_100K, "Added +100,000 Gold"), rowLp());
-        lootTab.addView(makeButtonPair(ctx,
-                "+10 Stat Pts", ACT_STAT_PTS, "Added +10 Stat Points",
-                "+5 Skill Pts", ACT_SKILL_PTS, "Added +5 Skill Points"), rowLp());
-        tabBodies[3] = lootTab;
-        tabContainer.addView(lootTab);
-
-        // ==================== TAB 4: COMBAT ====================
-        LinearLayout combatTab = makeTabBody(ctx);
-        combatTab.addView(makeSectionLabel("SURVIVABILITY & POWER"));
-        godBtn  = addToggleRow(combatTab, "God Mode (HP + Merc)", KEY_GOD_MODE);
-        manaBtn = addToggleRow(combatTab, "Infinite Mana", KEY_INF_MANA);
-        resBtn  = addToggleRow(combatTab, "Max All Resists", KEY_MAX_RES);
-        critBtn = addToggleRow(combatTab, "100% Crit (CB + DS)", KEY_CRIT_MODE);
-        ohkBtn  = addToggleRow(combatTab, "1-Hit Kill Monsters", KEY_ONE_HIT);
-
-        combatTab.addView(makeSectionLabel("RECOVERY"));
-        TextView healBtn = makeActionBtn("Full Heal", ACT_FULL_HEAL, "Restored HP / Mana / Stamina");
-        TextView resetBtn = makeActionBtn("Reset All Mods", ACT_RESET_ALL, "All mods reset to default");
-        resetBtn.setTextColor(0xFFFF9B8A);
-        LinearLayout recRow = new LinearLayout(ctx);
-        recRow.setOrientation(LinearLayout.HORIZONTAL);
-        recRow.addView(healBtn, halfWidthLp(dp(4)));
-        recRow.addView(resetBtn, halfWidthLp(0));
-        combatTab.addView(recRow, rowLp());
-        tabBodies[4] = combatTab;
-        tabContainer.addView(combatTab);
 
         scroll.addView(tabContainer);
         panel.addView(scroll, new LinearLayout.LayoutParams(
@@ -717,7 +790,26 @@ final class ModMenuOverlay extends FrameLayout {
         styleClassButtons();
         rebuildPresetCards();
 
-        // Build tab
+        // Squad tab
+        int st = DmActivity.nativeModGet(KEY_SQUAD_STANCE);
+        if (st < 0 || st >= STANCE_LABELS.length) st = 0;
+        squadStanceBtn.setText(STANCE_LABELS[st]);
+        styleValue(squadStanceBtn, st > 0);
+        styleToggle(squadPowerBtn, DmActivity.nativeModGet(KEY_SQUAD_POWER) != 0);
+        styleToggle(squadRegroupBtn, DmActivity.nativeModGet(KEY_SQUAD_REGROUP) != 0);
+
+        int mr = DmActivity.nativeModGet(KEY_MERC_ROLE);
+        if (mr < 0 || mr >= MROLE_LABELS.length) mr = 0;
+        mercRoleBtn.setText(MROLE_LABELS[mr]);
+        styleValue(mercRoleBtn, true);
+
+        int ma = DmActivity.nativeModGet(KEY_MERC_AURA);
+        if (ma < 0 || ma >= MAURA_LABELS.length) ma = 0;
+        mercAuraBtn.setText(MAURA_LABELS[ma]);
+        styleValue(mercAuraBtn, ma > 0);
+
+        // Hero tab
+        styleToggle(noClipBtn, DmActivity.nativeModGet(KEY_NO_CLIP) != 0);
         styleToggle(tpBtn, DmActivity.nativeModGet(KEY_GRANT_TP) != 0);
         styleToggle(boBtn, DmActivity.nativeModGet(KEY_GRANT_BO) != 0);
         int sk = DmActivity.nativeModGet(KEY_ALL_SKILLS);
@@ -730,6 +822,8 @@ final class ModMenuOverlay extends FrameLayout {
         styleValue(speedBtn, spd > 0);
 
         // World tab
+        styleToggle(mapRevealBtn, DmActivity.nativeModGet(KEY_MAP_REVEAL) != 0);
+        styleToggle(chaosBtn, DmActivity.nativeModGet(KEY_CHAOS_MODE) != 0);
         int diff = DmActivity.nativeModGet(KEY_DIFF_LVL);
         if (diff < 0 || diff >= DIFF_LABELS.length) diff = 0;
         diffBtn.setText(DIFF_LABELS[diff]);
