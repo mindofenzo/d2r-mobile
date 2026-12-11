@@ -4,15 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       app_id:
-        description: "Android package ID (keep default com.xiaoboluo.d2r or use e.g. com.xiaoboluo.d2r.mod to install side-by-side)"
+        description: "Android package ID (com.xiaoboluo.d2r or com.xiaoboluo.d2r.mod for side-by-side)"
         required: false
-        default: "com.xiaoboluo.d2r"
+        default: "com.xiaoboluo.d2r.mod"
+      base_tag:
+        description: "Upstream release tag matching your import pack (v2.3.5 = 3.3.94012-r45)"
+        required: false
+        default: "v2.3.5"
 
 jobs:
   build-android-apk:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout your fork (mod files)
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
@@ -40,24 +44,102 @@ jobs:
             "ndk;29.0.14206865" \
             "cmake;3.31.6"
 
+      - name: Prepare v2.3.5 (r45) source with mod menu
+        env:
+          BASE_TAG: ${{ github.event.inputs.base_tag || 'v2.3.5' }}
+        run: |
+          BUILD_DIR="$RUNNER_TEMP/d2r_build"
+          git clone --depth 1 --branch "$BASE_TAG" https://github.com/jhaizhou-ops/d2r-mobile.git "$BUILD_DIR"
+
+          cp dm/host/dm_modmenu.h "$BUILD_DIR/dm/host/"
+          cp dm/host/dm_modmenu.c "$BUILD_DIR/dm/host/"
+          cp dm/android/app/src/main/java/com/xiaoboluo/d2r/ModMenuOverlay.java "$BUILD_DIR/dm/android/app/src/main/java/com/xiaoboluo/d2r/"
+          cp dm/android/tools/gen_shell_stubs_no_romfs.py "$BUILD_DIR/dm/android/tools/"
+
+          python3 - "$BUILD_DIR" << 'EOF'
+          import pathlib, sys
+
+          root = pathlib.Path(sys.argv[1])
+
+          def replace_once(rel, old, new):
+              p = root / rel
+              t = p.read_text(encoding="utf-8")
+              assert t.count(old) == 1, f"{rel}: expected 1 match, got {t.count(old)}"
+              p.write_text(t.replace(old, new, 1), encoding="utf-8")
+
+          replace_once("dm/host/Makefile", "\tdm_lootfilter.c \\\n", "\tdm_lootfilter.c \\\n\tdm_modmenu.c \\\n")
+          replace_once(
+              "dm/host/diag.c",
+              '    if (main && player) DM_PROF(1, "s.kills", dm_kills_tick(G, player, (uint8_t *)main->base)); dm_ipf_frame(1);',
+              '    if (main && player) DM_PROF(1, "s.kills", dm_kills_tick(G, player, (uint8_t *)main->base)); dm_ipf_frame(1);\n'
+              '    { void dm_modmenu_server_tick(uint8_t *, uint64_t, uint64_t); if (main) dm_modmenu_server_tick((uint8_t *)main->base, G, player); }',
+          )
+          replace_once(
+              "dm/host/dm_vault_ui.c",
+              "static int g_sub, g_part, g_page[VT_NPART + 1], g_tiers = 7;",
+              "#ifdef VT_MAX_PART\nstatic int g_sub, g_part, g_page[VT_MAX_PART + 1], g_tiers = 7;\n#else\nstatic int g_sub, g_part, g_page[VT_NPART + 1], g_tiers = 7;\n#endif",
+          )
+          replace_once(
+              "dm/host/dm_vault_ui.c",
+              "    static int list[VT_NROW]; int n = 0, nu = 0, ns = 0;",
+              "#ifdef VT_MAX_ROW\n    static int list[VT_MAX_ROW]; int n = 0, nu = 0, ns = 0;\n#else\n    static int list[VT_NROW]; int n = 0, nu = 0, ns = 0;\n#endif",
+          )
+          replace_once("dm/android/jni_android.c", '#include "../host/hle.h"\n', '#include "../host/hle.h"\n#include "../host/dm_modmenu.h"\n')
+          jni = root / "dm/android/jni_android.c"
+          jni.write_text(jni.read_text(encoding="utf-8") + """
+          JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeModSet(JNIEnv *e, jclass c, jint k, jint v) { (void)e;(void)c; dm_modmenu_set((int)k, (int)v); }
+          JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeModGet(JNIEnv *e, jclass c, jint k) { (void)e;(void)c; return (jint)dm_modmenu_get((int)k); }
+          JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeModAction(JNIEnv *e, jclass c, jint a) { (void)e;(void)c; dm_modmenu_action((int)a); }
+          JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeModInGame(JNIEnv *e, jclass c) { (void)e;(void)c; return (jint)dm_modmenu_in_game(); }
+          """, encoding="utf-8")
+          replace_once(
+              "dm/android/app/src/main/java/com/xiaoboluo/d2r/DmActivity.java",
+              "    static native void nativePadGlyph(int glyph);\n",
+              "    static native void nativePadGlyph(int glyph);\n"
+              "    static native void nativeModSet(int key, int val);\n"
+              "    static native int nativeModGet(int key);\n"
+              "    static native void nativeModAction(int action);\n"
+              "    static native int nativeModInGame();\n",
+          )
+          replace_once(
+              "dm/android/app/src/main/java/com/xiaoboluo/d2r/DmActivity.java",
+              "    private CamThreats camThreats;\n",
+              "    private CamThreats camThreats;\n    private ModMenuOverlay modMenuOverlay;\n",
+          )
+          replace_once(
+              "dm/android/app/src/main/java/com/xiaoboluo/d2r/DmActivity.java",
+              "        if (camButtons == null) {\n"
+              "            camThreats = new CamThreats(this); gameFrame.addView(camThreats, new FrameLayout.LayoutParams(-1, -1));\n"
+              "            camButtons = new CamButtons(this); gameFrame.addView(camButtons, new FrameLayout.LayoutParams(-1, -1)); }\n",
+              "        if (camButtons == null) {\n"
+              "            camThreats = new CamThreats(this); gameFrame.addView(camThreats, new FrameLayout.LayoutParams(-1, -1));\n"
+              "            camButtons = new CamButtons(this); gameFrame.addView(camButtons, new FrameLayout.LayoutParams(-1, -1)); }\n"
+              "        if (modMenuOverlay == null) {\n"
+              "            modMenuOverlay = new ModMenuOverlay(this);\n"
+              "            gameFrame.addView(modMenuOverlay, new FrameLayout.LayoutParams(-1, -1));\n"
+              "        }\n",
+          )
+          EOF
+
       - name: Generate zero-RomFS shell stubs
         run: |
           mkdir -p "$RUNNER_TEMP/dm_gen"
-          python3 dm/android/tools/gen_shell_stubs_no_romfs.py "$RUNNER_TEMP/dm_gen"
+          python3 "$RUNNER_TEMP/d2r_build/dm/android/tools/gen_shell_stubs_no_romfs.py" "$RUNNER_TEMP/dm_gen"
 
       - name: Build Modded Android APK (arm64-v8a)
         env:
           ANDROID_SDK_ROOT: ${{ env.ANDROID_HOME }}
         run: |
-          gradle --no-daemon -p dm/android :app:assembleDebug \
+          gradle --no-daemon -p "$RUNNER_TEMP/d2r_build/dm/android" :app:assembleDebug \
             -PdmGenDir="$RUNNER_TEMP/dm_gen" \
             -PdmPython="$(which python3)" \
-            -PdmAppId="${{ github.event.inputs.app_id || 'com.xiaoboluo.d2r' }}"
-          cp dm/android/app/build/outputs/apk/debug/app-debug.apk D2RMobile-ModMenu-android.apk
+            -PdmAppId="${{ github.event.inputs.app_id || 'com.xiaoboluo.d2r.mod' }}"
+          cp "$RUNNER_TEMP/d2r_build/dm/android/app/build/outputs/apk/debug/app-debug.apk" D2RMobile-ModMenu-r45-android.apk
 
       - name: Upload Modded APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: D2RMobile-ModMenu-android
-          path: D2RMobile-ModMenu-android.apk
+          name: D2RMobile-ModMenu-r45-android
+          path: D2RMobile-ModMenu-r45-android.apk
           retention-days: 14
+          
