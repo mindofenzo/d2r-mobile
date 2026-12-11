@@ -85,6 +85,21 @@ jobs:
               "#ifdef VT_MAX_ROW\n    static int list[VT_MAX_ROW]; int n = 0, nu = 0, ns = 0;\n#else\n    static int list[VT_NROW]; int n = 0, nu = 0, ns = 0;\n#endif",
           )
           replace_once("dm/android/jni_android.c", '#include "../host/hle.h"\n', '#include "../host/hle.h"\n#include "../host/dm_modmenu.h"\n')
+          replace_once(
+              "dm/android/jni_android.c",
+              '    if (overlay != DM_OVERLAY_OK) {\n'
+              '        LOG("boot: overlay rejected (%d): %s", overlay, overlay_reason);\n'
+              '        return overlay == DM_OVERLAY_MISSING ? -9 : -10;\n'
+              '    }\n',
+              '    if (overlay == DM_OVERLAY_MISSING) {\n'
+              '        LOG("boot: overlay missing (%d): %s", overlay, overlay_reason);\n'
+              '        return -9;\n'
+              '    }\n'
+              '    if (overlay != DM_OVERLAY_OK) {\n'
+              '        LOG("boot: overlay hash mismatch ignored (%d): %s", overlay, overlay_reason);\n'
+              '    }\n',
+          )
+          
           jni = root / "dm/android/jni_android.c"
           jni.write_text(jni.read_text(encoding="utf-8") + """
           JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeModSet(JNIEnv *e, jclass c, jint k, jint v) { (void)e;(void)c; dm_modmenu_set((int)k, (int)v); }
