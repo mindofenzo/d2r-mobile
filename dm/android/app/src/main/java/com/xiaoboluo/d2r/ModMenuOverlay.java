@@ -15,26 +15,28 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 /**
- * In-app floating mod menu overlay v2 for D2R Mobile (non-root, no SYSTEM_ALERT_WINDOW required).
- * Renders a draggable "MOD" pill over the game surface and expands into a 4-tab Diablo-styled
- * control panel (Build, World, Loot, Combat) wired directly to dm/host/dm_modmenu.c via JNI.
+ * In-app floating mod menu overlay v3 for D2R Mobile (non-root, no SYSTEM_ALERT_WINDOW required).
+ * Renders a draggable "MOD" pill over the game surface and expands into a 5-tab Diablo-styled
+ * control panel (Presets, Build, World, Loot, Combat) wired directly to dm/host/dm_modmenu.c via JNI.
  */
 final class ModMenuOverlay extends FrameLayout {
     // Toggle / selector keys (must match dm/host/dm_modmenu.h)
-    private static final int KEY_GOD_MODE   = 0;
-    private static final int KEY_INF_MANA   = 1;
-    private static final int KEY_ONE_HIT    = 2;
-    private static final int KEY_XP_MUL     = 3;
-    private static final int KEY_GOLD_MUL   = 4;
-    private static final int KEY_SPEED_LVL  = 5;
-    private static final int KEY_DROP_LVL   = 6;
-    private static final int KEY_GRANT_TP   = 7;
-    private static final int KEY_GRANT_BO   = 8;
-    private static final int KEY_ALL_SKILLS = 9;
-    private static final int KEY_MAX_RES    = 10;
-    private static final int KEY_CRIT_MODE  = 11;
-    private static final int KEY_INF_DUR    = 12;
-    private static final int KEY_DIFF_LVL   = 13;
+    private static final int KEY_GOD_MODE     = 0;
+    private static final int KEY_INF_MANA     = 1;
+    private static final int KEY_ONE_HIT      = 2;
+    private static final int KEY_XP_MUL       = 3;
+    private static final int KEY_GOLD_MUL     = 4;
+    private static final int KEY_SPEED_LVL    = 5;
+    private static final int KEY_DROP_LVL     = 6;
+    private static final int KEY_GRANT_TP     = 7;
+    private static final int KEY_GRANT_BO     = 8;
+    private static final int KEY_ALL_SKILLS   = 9;
+    private static final int KEY_MAX_RES      = 10;
+    private static final int KEY_CRIT_MODE    = 11;
+    private static final int KEY_INF_DUR      = 12;
+    private static final int KEY_DIFF_LVL     = 13;
+    private static final int KEY_PLAYER_CLASS = 14;
+    private static final int KEY_ACTIVE_BUILD = 15;
 
     // One-shot action IDs (must match dm/host/dm_modmenu.h)
     private static final int ACT_STAT_PTS      = 1;
@@ -50,6 +52,7 @@ final class ModMenuOverlay extends FrameLayout {
     private static final int ACT_PACK_RESPEC   = 15;
     private static final int ACT_DROP_UNIQUES  = 16;
     private static final int ACT_WARP_BASE     = 100;
+    private static final int ACT_DROP_BUILD    = 500;
     private static final int ACT_SPAWN_BASE    = 1000;
 
     private static final int[] XP_VALUES         = { 1, 2, 5, 10, 25 };
@@ -59,13 +62,129 @@ final class ModMenuOverlay extends FrameLayout {
     private static final String[] DROP_LABELS    = { "Off", "5x", "10x", "25x", "100x" };
     private static final String[] DIFF_LABELS    = { "Normal 1x", "Story 0.5x", "Heroic 2x", "Brutal 4x" };
 
+    private static final String[] CLASS_SHORT = { "AMA", "SOR", "NEC", "PAL", "BAR", "DRU", "ASN", "WLK" };
+    private static final String[] CLASS_FULL  = {
+        "Amazon", "Sorceress", "Necromancer", "Paladin",
+        "Barbarian", "Druid", "Assassin", "Warlock"
+    };
+
+    private static final class BuildInfo {
+        final int id;
+        final int cls;
+        final String name;
+        final String subtitle;
+        final String howToPlay;
+        final String skillsText;
+        final String statsText;
+
+        BuildInfo(int id, int cls, String name, String subtitle, String howToPlay, String skillsText, String statsText) {
+            this.id = id;
+            this.cls = cls;
+            this.name = name;
+            this.subtitle = subtitle;
+            this.howToPlay = howToPlay;
+            this.skillsText = skillsText;
+            this.statsText = statsText;
+        }
+    }
+
+    // 16 iconic D2R presets (2 per class x 8 classes) matching k_builds[1..16] in dm_modmenu.c
+    private static final BuildInfo[] BUILDS = {
+        // Class 0: Amazon
+        new BuildInfo(1, 0, "Lightning Javazon", "S-Tier AoE & Boss Melter",
+            "Throw Lightning Fury into packs (pierce triggers massive chain bolts). Swap to Charged Strike in melee to delete Act Bosses in seconds. Keep Valkyrie up as a tank.",
+            "Maxed: Lightning Fury, Charged Strike, Ltng Strike, Power Strike, Ltng Bolt, Pierce, Valkyrie",
+            "Auto-Applied: +14 Skills, 95 IAS, -55% Enemy Ltng Res, +25% Ltng Dmg, Max Res, CBF, Enigma TP & CtA BO"),
+        new BuildInfo(2, 0, "Multishot / Strafe Bowazon", "Fast Screen-Clearing Physical",
+            "Cast Valkyrie, then sweep packs with Multiple Shot from afar or hold Strafe to auto-aim fast targets. Use Guided Arrow on bosses so every shot hits.",
+            "Maxed: Multiple Shot, Strafe, Guided Arrow, Critical Strike, Penetrate, Pierce, Valkyrie",
+            "Auto-Applied: +10 Skills, 120 IAS, +350% ED, 75% DS, 35% CB, 12% LL, 85 FRW, Max Res, CBF, TP & BO"),
+
+        // Class 1: Sorceress
+        new BuildInfo(3, 1, "Blizzard Sorceress", "S-Tier Solo & MF Classic",
+            "Cast Frozen Armor and BO. Drop Blizzard on packs and weave Ice Blast or Glacial Spike between cooldowns to freeze enemies in place. Static Field bosses first.",
+            "Maxed: Blizzard, Ice Blast, Glacial Spike, Ice Bolt, Cold Mastery, Static Field, Frozen Armor, Teleport",
+            "Auto-Applied: +16 Skills, 105 FCR, +40% Cold Dmg, -60% Enemy Cold Res, +220% MF, Max Res, CBF & CtA BO"),
+        new BuildInfo(4, 1, "ES Nova Sorceress", "S-Tier Speed Clear Tank",
+            "Keep Energy Shield active (your mana pool absorbs damage). Teleport straight into packs, tap Static Field once, then spam Nova until the screen pops.",
+            "Maxed: Nova, Static Field, Lightning Mastery, Telekinesis, Energy Shield, Warmth, Teleport",
+            "Auto-Applied: +15 Skills, 105 FCR, -70% Enemy Ltng Res, +25% Ltng Dmg, +500% Mana Regen, +120% Mana & BO"),
+
+        // Class 2: Necromancer
+        new BuildInfo(5, 2, "Summoner (Fishymancer)", "S-Tier Relaxed Army Clear",
+            "Raise your Skeleton army and Clay Golem. Curse packs with Amplify Damage (or Decrepify on bosses). As soon as 1-2 mobs drop, spam Corpse Explosion to clear the room.",
+            "Maxed: Raise Skeleton, Skeleton Mastery, Corpse Explosion, Amplify Dmg, Clay Golem, Summon Res, Decrepify, Bone Armor",
+            "Auto-Applied: +18 Skills, 125 FCR, Max Res, CBF, +220% MF, +300% Mana Regen, Enigma TP & CtA BO"),
+        new BuildInfo(6, 2, "Poison Nova Necro", "S-Tier Endgame AoE",
+            "Cast Lower Resist on packs, Teleport in, tap Poison Nova (re-cast every 2s), and finish stragglers with Corpse Explosion. Keep Bone Armor & Clay Golem active.",
+            "Maxed: Poison Nova, Poison Explosion, Poison Dagger, Lower Resist, Corpse Explosion, Clay Golem, Bone Armor",
+            "Auto-Applied: +16 Skills, 125 FCR, -65% Enemy Pois Res, +35% Pois Dmg, Max Res, CBF, Enigma TP & CtA BO"),
+
+        // Class 3: Paladin
+        new BuildInfo(7, 3, "Blessed Hammer (Hammerdin)", "S-Tier Iconic All-Rounder",
+            "Keep Holy Shield and Concentration aura active. Teleport right below/left of enemies and spin Blessed Hammers—magic damage shreds almost every area in the game.",
+            "Maxed: Blessed Hammer, Concentration, Vigor, Blessed Aim, Holy Shield",
+            "Auto-Applied: +16 Skills, 125 FCR, +95% All Res (+15 Max), CBF, +75% Life/Mana, +220% MF, Enigma TP & CtA BO"),
+        new BuildInfo(8, 3, "FoH / Smiter Hybrid", "S-Tier Chaos & Uber Boss Killer",
+            "Run Conviction and cast Fist of the Heavens into packs (Holy Bolts obliterate Demons & Undead). For bosses, switch aura to Fanaticism and hold Smite—never misses!",
+            "Maxed: Fist of the Heavens, Holy Bolt, Conviction, Holy Shield, Smite, Fanaticism",
+            "Auto-Applied: +14 Skills, 125 FCR, 75 IAS, 75% CB, 50% DS, -35% Enemy Ltng Res, Max Res, Enigma TP & BO"),
+
+        // Class 4: Barbarian
+        new BuildInfo(9, 4, "War Cry (Singer Barb)", "Tanky AoE Stun Caster",
+            "Buff with Battle Command and Battle Orders. Teleport into packs, cast Battle Cry on tough elites, and spam War Cry to stun-lock and shred mobs. Use Find Item on elite corpses!",
+            "Maxed: War Cry, Battle Cry, Taunt, Howl, Battle Orders, Battle Command, Find Item, Natural Resistance",
+            "Auto-Applied: +16 Skills, 105 FCR, +500% Mana Regen, +100% Max Mana, +250% MF, Max Res, CBF & Enigma TP"),
+        new BuildInfo(10, 4, "Whirlwind / Berserk Barb", "Classic Melee Shredder",
+            "Keep Battle Command and Battle Orders active. Spin short triangles through packs with Whirlwind to leech endlessly; use Berserk on Physical Immunes and bosses.",
+            "Maxed: Whirlwind, Blade Mastery, Berserk, Battle Orders, Battle Command, Iron Skin, Natural Res, Find Item",
+            "Auto-Applied: +10 Skills, 100 IAS, +400% ED, 85% DS, 65% CB, 15% LL, 10% ML, +250% AR, Max Res, CBF & TP"),
+
+        // Class 5: Druid
+        new BuildInfo(11, 5, "Wind Druid (Tornado)", "Dual Cold/Phys Safe Caster",
+            "Keep Cyclone Armor, Hurricane, Oak Sage, and Grizzly up. Teleport onto packs so Hurricane slows/chills them, then aim Tornadoes slightly past targets to hit cleanly.",
+            "Maxed: Tornado, Hurricane, Cyclone Armor, Twister, Oak Sage, Summon Grizzly",
+            "Auto-Applied: +16 Skills, 99 FCR, -35% Enemy Cold Res, +25% Cold Dmg, +75% Life/Mana, Max Res, TP & BO"),
+        new BuildInfo(12, 5, "Fire Druid (Fissure/Arma)", "Explosive Dual Fire/Phys",
+            "Keep Armageddon, Oak Sage, and Grizzly active. Drop Fissure under moving packs (enemies take huge ticks walking through it) and cast Volcano right under stationary bosses.",
+            "Maxed: Fissure, Armageddon, Volcano, Molten Boulder, Firestorm, Oak Sage, Summon Grizzly",
+            "Auto-Applied: +16 Skills, 99 FCR, -60% Enemy Fire Res, +35% Fire Dmg, +75% Life/Mana, Max Res, TP & BO"),
+
+        // Class 6: Assassin
+        new BuildInfo(13, 6, "Lightning Trapsin", "S-Tier Safe Solo Clearer",
+            "Keep Fade active. Drop 4 Lightning Sentries + 1 Death Sentry per pack (Death Sentry's Corpse Explosion wipes the whole screen). Use Cloak of Shadows & Mind Blast for safety.",
+            "Maxed: Lightning Sentry, Death Sentry, Charged Bolt Sentry, Shock Web, Fade, Mind Blast, Cloak of Shadows, Weapon Block",
+            "Auto-Applied: +16 Skills, 65 IAS (Max Trap Speed), 102 FCR, -55% Enemy Ltng Res, +25% Ltng Dmg, Max Res, TP & BO"),
+        new BuildInfo(14, 6, "Phoenix Strike (Mosaic)", "S-Tier Elemental Martial Arts",
+            "Keep Fade up. Build charges with Phoenix Strike (2 charges = Chain Ltng), Claws of Thunder, and Blades of Ice, then unleash with Dragon Talon kicks to detonate screens.",
+            "Maxed: Phoenix Strike, Claws of Thunder, Blades of Ice, Fists of Fire, Dragon Talon, Fade, Weapon Block, Cloak",
+            "Auto-Applied: +14 Skills, 100 IAS, +35% All Elem Dmg, -45% All Enemy Elem Res, 60% CB, 15% LL, Max Res, TP & BO"),
+
+        // Class 7: Warlock
+        new BuildInfo(15, 7, "Echoing Strike / Hex Purge", "S-Tier Patch 3.2 Powerhouse",
+            "Summon Defilers for shared damage, keep Hex Purge & Hex Siphon active, and throw Echoing Strike (aim further away to focus all 5 blades on bosses). Use Blade Warp or Teleport to zip between packs.",
+            "Maxed: Echoing Strike, Hex Purge, Mirrored Blades, Hex Bane, Hex Siphon, Eldritch Blast, Demonic Mastery, Summon Defiler, Blade Warp",
+            "Auto-Applied: +14 Skills, 125 FCR, 85 IAS, +250% ED, 65% DS, 40% CB, 12% LL, Max Res, CBF, TP & BO"),
+        new BuildInfo(16, 7, "Apocalypse / Blood Boil", "S-Tier Fire & Minion Detonator",
+            "Keep Hex Siphon up (infinite mana on kill) and Summon Tainted minions. Blanket rooms with Apocalypse & Flame Wave, and trigger Blood Boil on your demons for huge AoE bursts.",
+            "Maxed: Apocalypse, Flame Wave, Ring of Fire, Blood Boil, Blood Oath, Engorge, Summon Tainted, Hex Siphon",
+            "Auto-Applied: +16 Skills, 125 FCR, -60% Enemy Fire Res, +40% Fire Dmg, +400% Mana Regen, +75% Life/Mana, TP & BO"),
+    };
+
     private final TextView pill;
     private final LinearLayout panel;
     private final TextView statusBadge;
 
-    private final TextView[] tabBtns = new TextView[4];
-    private final LinearLayout[] tabBodies = new LinearLayout[4];
-    private int activeTab = 0;
+    private final TextView[] tabBtns = new TextView[5];
+    private final LinearLayout[] tabBodies = new LinearLayout[5];
+
+    // Presets tab views
+    private final TextView activeBuildBanner;
+    private final TextView clearBuildBtn;
+    private final TextView[] classBtns = new TextView[8];
+    private final LinearLayout presetCardsContainer;
+    private int selectedClass = 0;
+    private boolean userPickedClass = false;
 
     // Stateful control buttons refreshed from native state
     private final TextView tpBtn, boBtn, allSkillsBtn, speedBtn;
@@ -102,11 +221,11 @@ final class ModMenuOverlay extends FrameLayout {
         // 2. Collapsible Diablo-themed control panel
         panel = new LinearLayout(ctx);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setBackground(makeBox(0xEC120D0D, 0xFF8C2D22, dp(12), dp(1.5f)));
+        panel.setBackground(makeBox(0xEE120D0D, 0xFF8C2D22, dp(12), dp(1.5f)));
         panel.setPadding(dp(11), dp(9), dp(11), dp(9));
         panel.setElevation(dp(10));
         panel.setVisibility(View.GONE);
-        panel.setClickable(true); // prevent touches from leaking into the game behind the panel
+        panel.setClickable(true); // block touches from leaking into the game behind the open panel
 
         // Header row
         LinearLayout header = new LinearLayout(ctx);
@@ -115,7 +234,7 @@ final class ModMenuOverlay extends FrameLayout {
         header.setPadding(0, 0, 0, dp(6));
 
         TextView title = new TextView(ctx);
-        title.setText("D2R MOD MENU v2");
+        title.setText("D2R MOD MENU v3");
         title.setTextColor(0xFFF0CE82);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -139,22 +258,22 @@ final class ModMenuOverlay extends FrameLayout {
         header.addView(closeBtn);
         panel.addView(header);
 
-        // 4-tab selector bar
+        // 5-tab selector bar
         LinearLayout tabBar = new LinearLayout(ctx);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
         tabBar.setPadding(0, 0, 0, dp(6));
-        String[] tabNames = { "BUILD", "WORLD", "LOOT", "COMBAT" };
-        for (int i = 0; i < 4; i++) {
+        String[] tabNames = { "PRESETS", "BUILD", "WORLD", "LOOT", "COMBAT" };
+        for (int i = 0; i < 5; i++) {
             final int idx = i;
             TextView tb = new TextView(ctx);
             tb.setText(tabNames[i]);
             tb.setTypeface(Typeface.DEFAULT_BOLD);
-            tb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            tb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
             tb.setGravity(Gravity.CENTER);
-            tb.setPadding(dp(4), dp(6), dp(4), dp(6));
+            tb.setPadding(dp(2), dp(6), dp(2), dp(6));
             tb.setOnClickListener(v -> selectTab(idx));
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
-            if (i < 3) tlp.rightMargin = dp(4);
+            if (i < 4) tlp.rightMargin = dp(3);
             tabBar.addView(tb, tlp);
             tabBtns[i] = tb;
         }
@@ -164,7 +283,71 @@ final class ModMenuOverlay extends FrameLayout {
         ScrollView scroll = new ScrollView(ctx);
         FrameLayout tabContainer = new FrameLayout(ctx);
 
-        // ==================== TAB 0: BUILD ====================
+        // ==================== TAB 0: PRESETS ====================
+        LinearLayout presetsTab = makeTabBody(ctx);
+
+        // Active build status bar + Clear button
+        LinearLayout activeRow = new LinearLayout(ctx);
+        activeRow.setOrientation(LinearLayout.HORIZONTAL);
+        activeRow.setGravity(Gravity.CENTER_VERTICAL);
+        activeRow.setPadding(dp(8), dp(5), dp(6), dp(5));
+        activeRow.setBackground(makeBox(0xFF1E1615, 0xFF55322A, dp(8), dp(1)));
+
+        activeBuildBanner = new TextView(ctx);
+        activeBuildBanner.setTextColor(0xFFE8D8B8);
+        activeBuildBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        activeBuildBanner.setTypeface(Typeface.DEFAULT_BOLD);
+        activeRow.addView(activeBuildBanner, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+
+        clearBuildBtn = new TextView(ctx);
+        clearBuildBtn.setText("Clear");
+        clearBuildBtn.setTextColor(0xFFFF9B8A);
+        clearBuildBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        clearBuildBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        clearBuildBtn.setPadding(dp(8), dp(3), dp(8), dp(3));
+        clearBuildBtn.setBackground(makeBox(0xFF331B19, 0xFF7D3428, dp(6), dp(1)));
+        clearBuildBtn.setOnClickListener(v -> {
+            DmActivity.nativeModSet(KEY_ACTIVE_BUILD, 0);
+            refresh();
+            Toast.makeText(getContext(), "Cleared active build preset", Toast.LENGTH_SHORT).show();
+        });
+        activeRow.addView(clearBuildBtn);
+        presetsTab.addView(activeRow, rowLp());
+
+        // 8-Class selector (2 rows of 4)
+        presetsTab.addView(makeSectionLabel("SELECT CLASS (AUTO-DETECTS YOUR HERO)"));
+        for (int r = 0; r < 2; r++) {
+            LinearLayout crow = new LinearLayout(ctx);
+            crow.setOrientation(LinearLayout.HORIZONTAL);
+            for (int c = 0; c < 4; c++) {
+                final int clsIdx = r * 4 + c;
+                TextView cb = new TextView(ctx);
+                cb.setText(CLASS_SHORT[clsIdx]);
+                cb.setTypeface(Typeface.DEFAULT_BOLD);
+                cb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+                cb.setGravity(Gravity.CENTER);
+                cb.setPadding(dp(4), dp(5), dp(4), dp(5));
+                cb.setOnClickListener(v -> {
+                    selectedClass = clsIdx;
+                    userPickedClass = true;
+                    rebuildPresetCards();
+                    styleClassButtons();
+                });
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
+                if (c < 3) clp.rightMargin = dp(4);
+                crow.addView(cb, clp);
+                classBtns[clsIdx] = cb;
+            }
+            presetsTab.addView(crow, rowLp());
+        }
+
+        presetCardsContainer = new LinearLayout(ctx);
+        presetCardsContainer.setOrientation(LinearLayout.VERTICAL);
+        presetsTab.addView(presetCardsContainer, rowLp());
+        tabBodies[0] = presetsTab;
+        tabContainer.addView(presetsTab);
+
+        // ==================== TAB 1: BUILD ====================
         LinearLayout buildTab = makeTabBody(ctx);
         buildTab.addView(makeSectionLabel("BUILD ENABLERS"));
         tpBtn = addToggleRow(buildTab, "Teleport (Any Class)", KEY_GRANT_TP);
@@ -187,7 +370,7 @@ final class ModMenuOverlay extends FrameLayout {
             refresh();
         });
 
-        buildTab.addView(makeSectionLabel("STARTER RUNES & RESPEC"));
+        buildTab.addView(makeSectionLabel("STARTER RUNES & RANDOM UNIQUES"));
         buildTab.addView(makeButtonPair(ctx,
                 "Enigma Runes", ACT_PACK_ENIGMA, "Dropped Jah + Ith + Ber",
                 "Spirit Runes", ACT_PACK_SPIRIT, "Dropped Tal + Thul + Ort + Amn"), rowLp());
@@ -196,11 +379,11 @@ final class ModMenuOverlay extends FrameLayout {
                 "Infinity Runes", ACT_PACK_INFINITY, "Dropped Ber + Mal + Ber + Ist"), rowLp());
         buildTab.addView(makeButtonPair(ctx,
                 "Respec Token", ACT_PACK_RESPEC, "Dropped Token of Absolution",
-                "3x Uniques", ACT_DROP_UNIQUES, "Dropped Unique Ring, Amulet & Charm"), rowLp());
-        tabBodies[0] = buildTab;
+                "3x Random Uniques", ACT_DROP_UNIQUES, "Dropped 3 random ilvl-99 uniques!"), rowLp());
+        tabBodies[1] = buildTab;
         tabContainer.addView(buildTab);
 
-        // ==================== TAB 1: WORLD ====================
+        // ==================== TAB 2: WORLD ====================
         LinearLayout worldTab = makeTabBody(ctx);
         worldTab.addView(makeSectionLabel("DIFFICULTY TUNER"));
         diffBtn = addCycleRow(worldTab, "Monster HP", () -> {
@@ -237,10 +420,10 @@ final class ModMenuOverlay extends FrameLayout {
         worldTab.addView(makeButtonPair(ctx,
                 "Baal", ACT_SPAWN_BASE + 544, "Spawned Baal",
                 "Uber Diablo", ACT_SPAWN_BASE + 333, "Spawned Diablo Clone"), rowLp());
-        tabBodies[1] = worldTab;
+        tabBodies[2] = worldTab;
         tabContainer.addView(worldTab);
 
-        // ==================== TAB 2: LOOT ====================
+        // ==================== TAB 3: LOOT ====================
         LinearLayout lootTab = makeTabBody(ctx);
         lootTab.addView(makeSectionLabel("PROGRESSION & QOL"));
         xpBtn = addCycleRow(lootTab, "XP Multiplier", () -> {
@@ -275,10 +458,10 @@ final class ModMenuOverlay extends FrameLayout {
         lootTab.addView(makeButtonPair(ctx,
                 "+10 Stat Pts", ACT_STAT_PTS, "Added +10 Stat Points",
                 "+5 Skill Pts", ACT_SKILL_PTS, "Added +5 Skill Points"), rowLp());
-        tabBodies[2] = lootTab;
+        tabBodies[3] = lootTab;
         tabContainer.addView(lootTab);
 
-        // ==================== TAB 3: COMBAT ====================
+        // ==================== TAB 4: COMBAT ====================
         LinearLayout combatTab = makeTabBody(ctx);
         combatTab.addView(makeSectionLabel("SURVIVABILITY & POWER"));
         godBtn  = addToggleRow(combatTab, "God Mode (HP + Merc)", KEY_GOD_MODE);
@@ -296,18 +479,18 @@ final class ModMenuOverlay extends FrameLayout {
         recRow.addView(healBtn, halfWidthLp(dp(4)));
         recRow.addView(resetBtn, halfWidthLp(0));
         combatTab.addView(recRow, rowLp());
-        tabBodies[3] = combatTab;
+        tabBodies[4] = combatTab;
         tabContainer.addView(combatTab);
 
         scroll.addView(tabContainer);
         panel.addView(scroll, new LinearLayout.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
-        FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(dp(300), LayoutParams.WRAP_CONTENT);
+        FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(dp(320), LayoutParams.WRAP_CONTENT);
         panelLp.gravity = Gravity.TOP | Gravity.END;
-        panelLp.topMargin = dp(54);
-        panelLp.rightMargin = dp(14);
-        panelLp.bottomMargin = dp(14);
+        panelLp.topMargin = dp(52);
+        panelLp.rightMargin = dp(12);
+        panelLp.bottomMargin = dp(12);
         addView(panel, panelLp);
 
         selectTab(0);
@@ -323,8 +506,7 @@ final class ModMenuOverlay extends FrameLayout {
     }
 
     private void selectTab(int index) {
-        activeTab = index;
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             boolean sel = (i == index);
             tabBodies[i].setVisibility(sel ? View.VISIBLE : View.GONE);
             tabBtns[i].setTextColor(sel ? 0xFFFFE59E : 0xFFA89A8E);
@@ -332,6 +514,119 @@ final class ModMenuOverlay extends FrameLayout {
                     sel ? 0xFF7A2218 : 0xFF201A1A,
                     sel ? 0xFFE8B95B : 0xFF423632,
                     dp(7), dp(1)));
+        }
+    }
+
+    private void styleClassButtons() {
+        int playerCls = DmActivity.nativeModGet(KEY_PLAYER_CLASS);
+        for (int i = 0; i < 8; i++) {
+            boolean sel = (i == selectedClass);
+            boolean isHero = (i == playerCls);
+            classBtns[i].setText(isHero ? ("*" + CLASS_SHORT[i]) : CLASS_SHORT[i]);
+            classBtns[i].setTextColor(sel ? Color.WHITE : (isHero ? 0xFF9DF2A8 : 0xFFB8ACA0));
+            classBtns[i].setBackground(makeBox(
+                    sel ? 0xFF8C2318 : 0xFF221C1B,
+                    sel ? 0xFFE8B95B : (isHero ? 0xFF3E7A48 : 0xFF443835),
+                    dp(6), dp(1)));
+        }
+    }
+
+    private void rebuildPresetCards() {
+        Context ctx = getContext();
+        presetCardsContainer.removeAllViews();
+        int activeId = DmActivity.nativeModGet(KEY_ACTIVE_BUILD);
+
+        for (BuildInfo b : BUILDS) {
+            if (b.cls != selectedClass) continue;
+            boolean isActive = (b.id == activeId);
+
+            LinearLayout card = new LinearLayout(ctx);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(dp(9), dp(8), dp(9), dp(8));
+            card.setBackground(makeBox(
+                    isActive ? 0xFF281715 : 0xFF1A1414,
+                    isActive ? 0xFFE8B95B : 0xFF5A332A,
+                    dp(9), dp(1)));
+
+            // Title & subtitle
+            TextView nameTv = new TextView(ctx);
+            nameTv.setText(b.name + (isActive ? "  [ACTIVE]" : ""));
+            nameTv.setTextColor(isActive ? 0xFFFFE59E : 0xFFF3D999);
+            nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+            nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            card.addView(nameTv);
+
+            TextView subTv = new TextView(ctx);
+            subTv.setText(CLASS_FULL[b.cls] + "  •  " + b.subtitle);
+            subTv.setTextColor(0xFFB59B78);
+            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            subTv.setPadding(0, dp(1), 0, dp(5));
+            card.addView(subTv);
+
+            // How to Play guide box
+            TextView howTv = new TextView(ctx);
+            howTv.setText("HOW TO PLAY: " + b.howToPlay);
+            howTv.setTextColor(0xFFE6DDD0);
+            howTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            howTv.setPadding(0, 0, 0, dp(4));
+            card.addView(howTv);
+
+            TextView skTv = new TextView(ctx);
+            skTv.setText(b.skillsText);
+            skTv.setTextColor(0xFF9ED4B0);
+            skTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+            skTv.setPadding(0, 0, 0, dp(3));
+            card.addView(skTv);
+
+            TextView stTv = new TextView(ctx);
+            stTv.setText(b.statsText);
+            stTv.setTextColor(0xFFB9C6E0);
+            stTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+            stTv.setPadding(0, 0, 0, dp(6));
+            card.addView(stTv);
+
+            // Action row: 1-tap APPLY PRESET + optional Drop Gear
+            LinearLayout btnRow = new LinearLayout(ctx);
+            btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+            TextView applyBtn = new TextView(ctx);
+            applyBtn.setText(isActive ? "ACTIVE (TAP TO OFF)" : "APPLY PRESET");
+            applyBtn.setTextColor(Color.WHITE);
+            applyBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            applyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            applyBtn.setGravity(Gravity.CENTER);
+            applyBtn.setPadding(dp(6), dp(7), dp(6), dp(7));
+            applyBtn.setBackground(makeBox(
+                    isActive ? 0xFF2D6A36 : 0xFF8C2318,
+                    isActive ? 0xFF9DF2A8 : 0xFFE8B95B,
+                    dp(7), dp(1)));
+            applyBtn.setOnClickListener(v -> {
+                if (DmActivity.nativeModInGame() == 0) {
+                    Toast.makeText(getContext(), "Enter a game first to apply preset", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                int cur = DmActivity.nativeModGet(KEY_ACTIVE_BUILD);
+                int next = (cur == b.id) ? 0 : b.id;
+                DmActivity.nativeModSet(KEY_ACTIVE_BUILD, next);
+                refresh();
+                Toast.makeText(getContext(),
+                        next == 0 ? ("Cleared " + b.name) : ("Applied " + b.name + " (skills & gear stats active!)"),
+                        Toast.LENGTH_SHORT).show();
+            });
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.4f);
+            alp.rightMargin = dp(4);
+            btnRow.addView(applyBtn, alp);
+
+            TextView dropBtnLocal = makeActionBtn("Drop Gear", ACT_DROP_BUILD + b.id,
+                    "Dropped ilvl-99 uniques for " + b.name);
+            btnRow.addView(dropBtnLocal, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+
+            card.addView(btnRow);
+
+            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                    LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+            cardLp.topMargin = dp(6);
+            presetCardsContainer.addView(card, cardLp);
         }
     }
 
@@ -373,14 +668,38 @@ final class ModMenuOverlay extends FrameLayout {
     private void setExpanded(boolean show) {
         expanded = show;
         panel.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (show) refresh();
+        if (show) {
+            userPickedClass = false; // auto-snap to active hero's class on open
+            refresh();
+        }
     }
 
     private void refresh() {
         boolean inGame = DmActivity.nativeModInGame() != 0;
-        statusBadge.setText(inGame ? "IN GAME" : "MENU");
+        int playerCls = DmActivity.nativeModGet(KEY_PLAYER_CLASS);
+        if (inGame && playerCls >= 0 && playerCls < 8 && !userPickedClass) {
+            selectedClass = playerCls;
+        }
+        String badgeText = inGame && playerCls >= 0 && playerCls < 8
+                ? CLASS_SHORT[playerCls]
+                : (inGame ? "IN GAME" : "MENU");
+        statusBadge.setText(badgeText);
         statusBadge.setTextColor(inGame ? 0xFF9DF2A8 : 0xFFFFD27F);
         statusBadge.setBackground(makeBox(inGame ? 0x44206028 : 0x44604818, 0x00000000, dp(6), 0));
+
+        // Presets tab
+        int activeId = DmActivity.nativeModGet(KEY_ACTIVE_BUILD);
+        if (activeId >= 1 && activeId <= BUILDS.length) {
+            activeBuildBanner.setText("Active: " + BUILDS[activeId - 1].name);
+            activeBuildBanner.setTextColor(0xFF9DF2A8);
+            clearBuildBtn.setVisibility(View.VISIBLE);
+        } else {
+            activeBuildBanner.setText("Active Preset: None");
+            activeBuildBanner.setTextColor(0xFFB8ACA0);
+            clearBuildBtn.setVisibility(View.GONE);
+        }
+        styleClassButtons();
+        rebuildPresetCards();
 
         // Build tab
         styleToggle(tpBtn, DmActivity.nativeModGet(KEY_GRANT_TP) != 0);
@@ -429,7 +748,7 @@ final class ModMenuOverlay extends FrameLayout {
         tv.setText(text);
         tv.setTextColor(0xFFA89070);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
         tv.setPadding(0, dp(5), 0, dp(3));
         return tv;
     }
@@ -482,7 +801,7 @@ final class ModMenuOverlay extends FrameLayout {
         btn.setText(label);
         btn.setTextColor(0xFFF3D999);
         btn.setTypeface(Typeface.DEFAULT_BOLD);
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         btn.setGravity(Gravity.CENTER);
         btn.setPadding(dp(6), dp(7), dp(6), dp(7));
         btn.setBackground(makeBox(0xFF2B1C1A, 0xFF7D3428, dp(8), dp(1)));
