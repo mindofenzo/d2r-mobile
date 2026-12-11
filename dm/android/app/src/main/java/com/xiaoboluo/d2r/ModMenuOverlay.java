@@ -70,6 +70,7 @@ final class ModMenuOverlay extends FrameLayout {
     private static final int ACT_WARP_BASE         = 100;
     private static final int ACT_DROP_BUILD    = 500;
     private static final int ACT_SPAWN_BASE    = 1000;
+    private static final int ACT_ALLY_BASE     = 2000;
 
     private static final int[] XP_VALUES         = { 1, 2, 5, 10, 25 };
     private static final int[] GOLD_VALUES       = { 1, 5, 10, 50 };
