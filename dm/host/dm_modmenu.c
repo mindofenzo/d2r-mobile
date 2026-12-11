@@ -1,4 +1,4 @@
-// In-app Android Mod Menu v4.2 backend for D2R Mobile.
+// In-app Android Mod Menu v5 backend for D2R Mobile.
 // Runs on the server tick (dm_modmenu_server_tick called from diag.c) and exposes
 // thread-safe atomic controls called from JNI (jni_android.c).
 //
@@ -31,6 +31,7 @@
 
 // Exported from dm_actions.c (dm_actions.h): auto-equips an item from inventory
 extern void dm_item_equip(uint32_t item_id);
+extern void dm_item_unequip(uint32_t item_id);
 
 // Standard D2R stat IDs (itemstatcost.txt)
 enum {
@@ -126,6 +127,10 @@ static _Atomic int g_pending_warp       = 0;
 static _Atomic int g_pending_spawn      = 0;
 static _Atomic int g_pending_drop_build = 0;
 static _Atomic int g_pending_full_setup = 0;
+static _Atomic int g_pending_revert     = 0;
+static _Atomic int g_pending_unlock_all = 0;
+static _Atomic int g_pending_kit_merc   = 0;
+static _Atomic int g_pending_sunder     = 0;
 
 // Delta tracking so toggling modifiers or switching builds cleanly restores original stats
 static int g_applied_xp_pct     = -1;
@@ -146,6 +151,15 @@ static int g_eq_idx      = 0;
 static uint32_t g_eq_next_tick = 0;
 static int g_hb_build_id = 0;
 static uint32_t g_hb_next_tick = 0;
+
+// Revert-to-Lv1 state machine (stage 1: wipe bag, 2: unequip worn items, 3: wipe bag + reset Lv1/skills/hotbar)
+static int g_revert_stage = 0;
+static int g_revert_tries = 0;
+static uint32_t g_revert_next_tick = 0;
+
+// Kit-Out-Merc state machine (spawns & equips Helm/Armor/Weapon onto hired merc via 0x5b)
+static int g_merc_idx = -1;
+static uint32_t g_merc_next_tick = 0;
 
 // Drop-rate table backup (mirrors dm_custom.c's TreasureClassEx & ItemRatio scaling)
 enum { TC_REC = 0x1e8, IR_REC = 0x44 };
@@ -674,6 +688,279 @@ static void apply_hotbar_bindings(uint8_t *b, int bid) {
     }
 }
 
+// Elemental Sunder Charm index per build (0=Cold, 1=Fire, 2=Ltng, 3=Pois, 4=Phys, 5=Magic)
+static const int8_t k_build_sunder[17] = {
+    4, // 0: default (Bone Break - Phys)
+    2, // 1: Lightning Javazon (Crack of the Heavens)
+    4, // 2: Multishot Bowazon (Bone Break)
+    0, // 3: Blizzard Sorc (Cold Rupture)
+    2, // 4: ES Nova Sorc (Crack of the Heavens)
+    4, // 5: Summoner Necro (Bone Break)
+    3, // 6: Poison Nova Necro (Rotting Fissure)
+    5, // 7: Hammerdin (Black Cleft)
+    5, // 8: FoH / Smiter (Black Cleft)
+    4, // 9: War Cry Barb (Bone Break)
+    4, // 10: Whirlwind Barb (Bone Break)
+    4, // 11: Wind Druid (Bone Break)
+    1, // 12: Fire Druid (Flame Rift)
+    2, // 13: Lightning Trapsin (Crack of the Heavens)
+    2, // 14: Phoenix Strike (Crack of the Heavens)
+    4, // 15: Echoing Strike Warlock (Bone Break)
+    1, // 16: Apocalypse Warlock (Flame Rift)
+};
+
+// Canonical D2R Lv 1 starting stats per class (0=Ama..7=Wlk)
+static const struct { int str, dex, vit, ene, hp, mp, stam; } k_lv1_stats[8] = {
+    { 20, 25, 20, 15, 50, 15, 84 }, // 0: Amazon
+    { 10, 25, 10, 35, 40, 35, 74 }, // 1: Sorceress
+    { 15, 25, 15, 25, 45, 25, 79 }, // 2: Necromancer
+    { 25, 20, 25, 15, 55, 15, 89 }, // 3: Paladin
+    { 30, 20, 25, 10, 55, 10, 92 }, // 4: Barbarian
+    { 15, 20, 25, 20, 55, 20, 84 }, // 5: Druid
+    { 20, 20, 20, 25, 50, 25, 95 }, // 6: Assassin
+    { 15, 20, 20, 25, 50, 25, 84 }, // 7: Warlock
+};
+
+// Keep Horadric Cube & quest items intact when wiping main inventory bag
+static int is_protected_bag_item(uint8_t *b, uint64_t it) {
+    uint32_t code = ((uint32_t (*)(uint64_t))(uintptr_t)(b + DA(0x570260)))(it);
+    static const char *const k_keep[] = {
+        "box", "bks", "bkd", "leg", "hdm", "ass", "j34", "g34",
+        "xyz", "g33", "tr1", "mss", "vip", "hst", "msf", "qey",
+        "qbr", "qhr", "qf1", "qf2", "bbb", "ice", "tr2", "tbk", "ibk"
+    };
+    for (unsigned i = 0; i < sizeof k_keep / sizeof k_keep[0]; i++) {
+        if (memcmp(&code, k_keep[i], 3) == 0) return 1;
+    }
+    return 0;
+}
+
+// Cleanly delete all non-quest items in main inventory (mode == 0, page == 0)
+// using verified dm_vault.c:171-173 detach + notify + free sequence.
+static int wipe_main_inventory(uint8_t *b, uint64_t G, uint64_t player) {
+    uint64_t inv = rd64(player + 0x90);
+    if (!inv || *(volatile uint32_t *)(uintptr_t)inv != 0x01020304) return 0;
+
+    uint64_t list[128];
+    int n = 0;
+    for (uint64_t it = rd64(inv + 0x10), k = 0; it && k < 512 && n < 128; k++) {
+        uint64_t d = rd64(it + 0x10);
+        if (!d) break;
+        uint64_t next = rd64(d + 0xb0);
+        uint32_t mode = *(volatile uint32_t *)(uintptr_t)(it + 0xc);
+        uint8_t page = *(volatile uint8_t *)(uintptr_t)(d + 0x55);
+        if (mode == 0 && page == 0 && rd64(d + 0xa0) && !is_protected_bag_item(b, it)) {
+            list[n++] = it;
+        }
+        it = next;
+    }
+
+    for (int i = 0; i < n; i++) {
+        uint64_t it = list[i];
+        uint64_t d = rd64(it + 0x10);
+        uint64_t pp = rd64(it + 0x38);
+        if (!d || *(volatile uint32_t *)(uintptr_t)(it + 0xc) != 0) continue;
+        int page = *(volatile uint8_t *)(uintptr_t)(d + 0x55);
+        int x = pp ? *(int32_t *)(uintptr_t)(pp + 0x10) : 0;
+        int y = pp ? *(int32_t *)(uintptr_t)(pp + 0x14) : 0;
+        ((void (*)(uint64_t))(uintptr_t)(b + DA(0x55e430)))(it);
+        ((void (*)(uint64_t, uint64_t, uint64_t, int, int, int, int, int, int))(uintptr_t)(b + DA(0x642f70)))(
+            G, player, it, 0x20, 4, 0, page, y, x);
+        ((void (*)(uint64_t, uint64_t))(uintptr_t)(b + DA(0x658be0)))(G, it);
+    }
+    return n;
+}
+
+// Find the first worn item (mode == 1) on the player's body and return its unit ID (0 if none)
+static uint32_t find_first_worn_item_id(uint64_t player) {
+    uint64_t inv = rd64(player + 0x90);
+    if (!inv || *(volatile uint32_t *)(uintptr_t)inv != 0x01020304) return 0;
+    for (uint64_t it = rd64(inv + 0x10), k = 0; it && k < 512; k++) {
+        uint64_t d = rd64(it + 0x10);
+        if (!d) break;
+        if (*(volatile uint32_t *)(uintptr_t)(it + 0xc) == 1) {
+            return *(volatile uint32_t *)(uintptr_t)(it + 8);
+        }
+        it = rd64(d + 0xb0);
+    }
+    return 0;
+}
+
+// Clear hotbar back to basic Attack (0) on A and empty on B/X/Y/R + alt bar (leaves ZR free)
+static void reset_hotbar_bindings(uint8_t *b) {
+    if (!b) return;
+    static const uint32_t k_face_lg[5]  = { 0x2000u, 0x1000u, 0x8000u, 0x4000u, 0x0200u };
+    static const uint32_t k_def_norm[5] = { 0u, 1u, 3u, 2u, 4u };
+    static const uint32_t k_def_alt[5]  = { 6u, 7u, 9u, 8u, 10u };
+    uint8_t *map_tbl  = b + DA(0x2d13cbc);
+    uint8_t *bind_tbl = b + DA(0x2d5f0c0);
+    int32_t no_item = -1;
+
+    for (int f = 0; f < 5; f++) {
+        uint32_t sl[2] = { k_def_norm[f], k_def_alt[f] };
+        for (int i = 0; i < 6; i++) {
+            uint32_t lg = 0;
+            memcpy(&lg, map_tbl + 12 * i, 4);
+            if (lg == k_face_lg[f]) {
+                uint32_t nm = 0, al = 0;
+                memcpy(&nm, map_tbl + 12 * i + 4, 4);
+                memcpy(&al, map_tbl + 12 * i + 8, 4);
+                if (nm < 6 && al >= 6 && al < 12) { sl[0] = nm; sl[1] = al; }
+                break;
+            }
+        }
+        int32_t sk[2] = { (f == 0) ? 0 : -1, -1 };
+        for (int k = 0; k < 2; k++) {
+            if (sl[k] < 12) {
+                memcpy(bind_tbl + (uint64_t)sl[k] * 28 + 0, &sk[k], 4);
+                memcpy(bind_tbl + (uint64_t)sl[k] * 28 + 4, &no_item, 4);
+                memcpy(bind_tbl + (uint64_t)(16 + sl[k]) * 28 + 0, &sk[k], 4);
+                memcpy(bind_tbl + (uint64_t)(16 + sl[k]) * 28 + 4, &no_item, 4);
+            }
+        }
+    }
+}
+
+// Zero all learned class skills (skill_id >= 6) on a unit's skill list
+static void clear_unit_learned_skills(uint64_t unit) {
+    if (!unit) return;
+    uint64_t sl = rd64(unit + 0x100);
+    for (uint64_t nd = sl ? rd64(sl) : 0, k = 0; nd && k < 512; nd = rd64(nd + 8), k++) {
+        uint64_t r = rd64(nd);
+        if (r && *(int16_t *)(uintptr_t)r >= 6 && *(int32_t *)(uintptr_t)(nd + 0x44) == -1) {
+            *(int32_t *)(uintptr_t)(nd + 0x38) = 0;
+        }
+    }
+}
+
+// Reset character back to clean Lv 1 base stats, zero skills, and basic Attack hotbar
+static void finish_revert_to_lv1(uint8_t *b, uint64_t G, uint64_t player) {
+    int pcls = (int)(*(volatile uint32_t *)(uintptr_t)(player + 4));
+    if (pcls < 0 || pcls > 7) pcls = 0;
+
+    // 1. Wipe all non-quest items in main inventory (now includes unequipped preset gear)
+    int wiped = wipe_main_inventory(b, G, player);
+
+    // 2. Zero learned class skills on both server & client player
+    clear_unit_learned_skills(player);
+    uint64_t cpl = get_client_player(b, player);
+    if (cpl) clear_unit_learned_skills(cpl);
+
+    // 3. Reset Level, XP, Stat/Skill points & base attributes to canonical Lv 1
+    ss(b, player, STAT_LEVEL, 1);
+    ss(b, player, STAT_EXPERIENCE, 0);
+    ss(b, player, STAT_STATPTS, 0);
+    ss(b, player, STAT_SKILLPTS, 0);
+    ss(b, player, STAT_STRENGTH,   k_lv1_stats[pcls].str);
+    ss(b, player, STAT_DEXTERITY,  k_lv1_stats[pcls].dex);
+    ss(b, player, STAT_VITALITY,   k_lv1_stats[pcls].vit);
+    ss(b, player, STAT_ENERGY,     k_lv1_stats[pcls].ene);
+    ss(b, player, STAT_MAXHP,      k_lv1_stats[pcls].hp << 8);
+    ss(b, player, STAT_HP,         k_lv1_stats[pcls].hp << 8);
+    ss(b, player, STAT_MAXMANA,    k_lv1_stats[pcls].mp << 8);
+    ss(b, player, STAT_MANA,       k_lv1_stats[pcls].mp << 8);
+    ss(b, player, STAT_MAXSTAMINA, k_lv1_stats[pcls].stam << 8);
+    ss(b, player, STAT_STAMINA,    k_lv1_stats[pcls].stam << 8);
+
+    // 4. Reset hotbar & select basic Attack (0) on L/R
+    reset_hotbar_bindings(b);
+    uint8_t pk_l[9] = { 0x3c, 0, 0, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff };
+    uint8_t pk_r[9] = { 0x3c, 0, 0, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff };
+    feed_c2s_packet(b, G, player, pk_l, 9);
+    feed_c2s_packet(b, G, player, pk_r, 9);
+
+    LOG("modmenu: reverted hero (class %d) to clean Lv 1 (wiped %d bag items)", pcls, wiped);
+}
+
+// Write verified .d2s quest completion flags to a 96-byte quest buffer
+static void set_unlock_quest_flags(uint8_t *f) {
+    if (!f) return;
+    // Complete Act bosses (Andariel/Duriel/Mephisto/Diablo/Baal -> unlocks all Acts + Nightmare + Hell),
+    // Blood Raven (unlocks Kashya Mercenary), Cain, Den/Radament/Lam Esen/Golden Bird/Izual/Anya/Ancients
+    static const uint8_t k_done_offsets[] = {
+        0x00, 0x02, 0x04, 0x08, 0x0c, 0x0e, // Act 1 (Blood Raven = 0x04, Andariel = 0x0c)
+        0x10, 0x12, 0x1c, 0x1e,             // Act 2 (Radament = 0x12, Duriel = 0x1c)
+        0x20, 0x22, 0x28, 0x2c, 0x2e,       // Act 3 (Lam Esen = 0x22, Bird = 0x28, Meph = 0x2c)
+        0x30, 0x32, 0x34, 0x36,             // Act 4 (Izual = 0x32, Diablo = 0x34)
+        0x38, 0x4a, 0x4e, 0x50              // Act 5 (Anya = 0x4a, Ancients = 0x4e, Baal = 0x50)
+    };
+    for (unsigned i = 0; i < sizeof k_done_offsets; i++) {
+        f[k_done_offsets[i]] |= 0x01;
+    }
+    // Keep Larzuk Socket (0x46) & Akara Respec (0x52) ready to claim
+    f[0x46] = (uint8_t)((f[0x46] & ~1u) | 2u);
+    f[0x52] = (uint8_t)((f[0x52] & ~1u) | 2u);
+}
+
+// Unlock Hell difficulty, all 5 Acts, Kashya Mercenary, Larzuk & Akara Respec across all difficulties
+static void unlock_all_progression(uint8_t *b, uint64_t player) {
+    uint64_t pd = rd64(player + 0x10);
+    if (!pd) return;
+    for (unsigned diff = 0; diff < 3; diff++) {
+        uint64_t qr = rd64(pd + 0x40 + 8 * (uint64_t)diff);
+        uint8_t *f = qr ? (uint8_t *)(uintptr_t)rd64(qr) : NULL;
+        if (f) set_unlock_quest_flags(f);
+    }
+    uint64_t c = rd64((uint64_t)(uintptr_t)(b + DA(0x2d5ec18)));
+    uint8_t *cf = c ? (uint8_t *)(uintptr_t)rd64(c) : NULL;
+    if (cf) set_unlock_quest_flags(cf);
+    LOG("modmenu: unlocked Hell, all 5 Acts, Kashya Mercenary, Larzuk Socket & key quests");
+}
+
+// Spawn, identify, pick up into inventory, and equip an item directly onto the hired mercenary (packet 0x5b)
+static void equip_merc_slot(uint8_t *b, uint64_t G, uint64_t player, uint64_t merc,
+                            const char *code4, int urow, uint32_t bodyloc) {
+    uint64_t it = spawn_item_ilvl(b, G, player, code4, 7, 110, urow);
+    if (!it) return;
+
+    // 1. Identify immediately
+    ((int (*)(uint64_t, uint64_t, uint64_t))(uintptr_t)(b + DA(0x78acf0)))(G, player, it);
+
+    // 2. Pick up into player's inventory (0x16) so 0x5b can transfer it to merc
+    uint32_t item_id = *(volatile uint32_t *)(uintptr_t)(it + 8);
+    uint64_t ip = rd64(it + 0x38);
+    uint8_t pk16[17] = { 0x16 };
+    uint32_t one = 1;
+    memcpy(pk16 + 1, &item_id, 4);
+    if (ip) {
+        memcpy(pk16 + 5, (void *)(uintptr_t)(ip + 0x10), 4);
+        memcpy(pk16 + 9, (void *)(uintptr_t)(ip + 0x14), 4);
+    }
+    memcpy(pk16 + 13, &one, 4);
+    feed_c2s_packet(b, G, player, pk16, 17);
+
+    // 3. Equip directly from inventory cell onto mercenary via verified 0x5b packet (dm_rift.c:893-895)
+    if (*(volatile uint32_t *)(uintptr_t)(it + 0xc) == 0) {
+        ip = rd64(it + 0x38);
+        uint32_t cell = ip ? ((*(uint32_t *)(uintptr_t)(ip + 0x10) & 0xffffu) | (*(uint32_t *)(uintptr_t)(ip + 0x14) << 16)) : 0;
+        uint32_t merc_id = *(volatile uint32_t *)(uintptr_t)(merc + 8);
+        uint32_t none = 0xffffffffu;
+        uint8_t pk5b[25] = { 0x5b };
+        memcpy(pk5b + 1,  &item_id, 4);
+        memcpy(pk5b + 5,  &merc_id, 4);
+        memcpy(pk5b + 9,  &none,    4);
+        memcpy(pk5b + 13, &bodyloc, 4);
+        memcpy(pk5b + 17, &cell,    4);
+        memcpy(pk5b + 21, &cell,    4);
+        feed_c2s_packet(b, G, player, pk5b, 25);
+    }
+}
+
+// Spawn, identify & pick up the matching Sunder Charm (RoTW PreCrafted or Classic row)
+static void give_build_sunder_charm(uint8_t *b, uint64_t G, uint64_t player, int active_bid) {
+    int sidx = (active_bid >= 1 && active_bid <= 16) ? (int)k_build_sunder[active_bid] : 4;
+    if (sidx < 0 || sidx > 5) sidx = 4;
+    // Reign of the Warlock mode check from dm_rift.c:1082
+    uint64_t gm = rd64((uint64_t)(uintptr_t)(b + DA(0x2d20b80)));
+    int is_rotw = (gm && *(volatile uint8_t *)(uintptr_t)(gm + 0x5c) == 3);
+    static const int k_rotw_rows[6]    = { 426, 428, 429, 430, 431, 432 };
+    static const int k_classic_rows[6] = { 401, 402, 403, 404, 405, 406 };
+    int urow = is_rotw ? k_rotw_rows[sidx] : k_classic_rows[sidx];
+    gear_item_t charm = { "cm3 ", (int16_t)urow, 0 };
+    give_and_equip_item(b, G, player, &charm);
+    LOG("modmenu: gave Sunder Charm (elem %d, rotw=%d, urow=%d)", sidx, is_rotw, urow);
+}
+
 static void ensure_endgame_floor(uint8_t *b, uint64_t player) {
     if (gs(b, player, STAT_LEVEL) < 85) {
         ss(b, player, STAT_LEVEL, 85);
@@ -932,7 +1219,11 @@ void dm_modmenu_action(int action) {
         case DM_MOD_ACT_SKILL_PTS:  atomic_fetch_add(&g_pending_skill_pts, 5); break;
         case DM_MOD_ACT_GOLD_100K:  atomic_fetch_add(&g_pending_gold, 100000); break;
         case DM_MOD_ACT_FULL_HEAL:  atomic_store(&g_pending_heal, 1); break;
-        case DM_MOD_ACT_IDENT_ALL:  atomic_store(&g_pending_ident_all, 1); break;
+        case DM_MOD_ACT_IDENT_ALL:     atomic_store(&g_pending_ident_all, 1); break;
+        case DM_MOD_ACT_REVERT_PRESET: atomic_store(&g_pending_revert, 1); break;
+        case DM_MOD_ACT_UNLOCK_ALL:    atomic_store(&g_pending_unlock_all, 1); break;
+        case DM_MOD_ACT_KIT_MERC:      atomic_store(&g_pending_kit_merc, 1); break;
+        case DM_MOD_ACT_DROP_SUNDER:   atomic_store(&g_pending_sunder, 1); break;
         case DM_MOD_ACT_PACK_ENIGMA:
         case DM_MOD_ACT_PACK_SPIRIT:
         case DM_MOD_ACT_PACK_INSIGHT:
@@ -985,6 +1276,9 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
         g_eq_build_id = 0;
         g_eq_idx = 0;
         g_hb_build_id = 0;
+        g_revert_stage = 0;
+        g_revert_tries = 0;
+        g_merc_idx = -1;
         memset(g_scaled_ids, 0, sizeof g_scaled_ids);
         g_scaled_head = 0;
         g_scaled_diff_lvl = -1;
@@ -998,7 +1292,95 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
     uint32_t pmode = *(volatile uint32_t *)(uintptr_t)(player + 0xc);
     int alive = (pmode != 0 && pmode != 17 && gs(b, player, STAT_HP) > 0);
 
-    // 1. Build Preset: separate one-shot APPLY PRESET setup from Quick-Restart stat/hotbar restore
+    // 0. Toggle-Off Revert to Lv 1 (unequips worn gear, wipes bag, resets skills/stats/hotbar)
+    if (atomic_exchange(&g_pending_revert, 0) && alive) {
+        if (g_applied_build > 0) {
+            apply_build_stats(b, G, player, g_applied_build, -1, 0);
+            g_applied_build = 0;
+        }
+        atomic_store(&g_active_build, 0);
+        atomic_store(&g_pending_full_setup, 0);
+        g_eq_build_id = 0;
+        g_eq_idx = 0;
+        g_hb_build_id = 0;
+        wipe_main_inventory(b, G, player);
+        g_revert_stage = 2;
+        g_revert_tries = 0;
+        g_revert_next_tick = tq + 2;
+    }
+    if (g_revert_stage == 2 && alive && tq >= g_revert_next_tick) {
+        uint32_t worn_id = find_first_worn_item_id(player);
+        if (worn_id && g_revert_tries < 24) {
+            dm_item_unequip(worn_id);
+            g_revert_tries++;
+            g_revert_next_tick = tq + 4;
+        } else {
+            g_revert_stage = 3;
+            g_revert_next_tick = tq + 4;
+        }
+    } else if (g_revert_stage == 3 && alive && tq >= g_revert_next_tick) {
+        finish_revert_to_lv1(b, G, player);
+        g_revert_stage = 0;
+    }
+
+    // 0b. 1-Tap Unlock Hell + All 5 Acts + Kashya Mercenary + Quests
+    if (atomic_exchange(&g_pending_unlock_all, 0)) {
+        unlock_all_progression(b, player);
+    }
+
+    // 0c. 1-Tap Drop Build Sunder Charm
+    if (atomic_exchange(&g_pending_sunder, 0) && alive) {
+        give_build_sunder_charm(b, G, player, atomic_load(&g_active_build));
+    }
+
+    // 0d. 1-Tap Kit Out Mercenary (levels merc to 85 & equips Andariel's + Leviathan + Reaper's/Windforce/Azurewrath)
+    if (atomic_exchange(&g_pending_kit_merc, 0) && alive) {
+        uint64_t merc = ((uint64_t (*)(uint64_t, uint64_t, int, int))(uintptr_t)(b + DA(0x6c3130)))(G, player, 7, 0);
+        if (!merc) {
+            // Auto-unlock Blood Raven so player can immediately hire a merc from Kashya
+            unlock_all_progression(b, player);
+            LOG("modmenu: no mercenary hired yet — unlocked Kashya/All Acts so you can hire one first");
+        } else {
+            if (gs(b, merc, STAT_LEVEL) < 85) ss(b, merc, STAT_LEVEL, 85);
+            if (gs(b, merc, STAT_STRENGTH) < 220) ss(b, merc, STAT_STRENGTH, 220);
+            if (gs(b, merc, STAT_DEXTERITY) < 180) ss(b, merc, STAT_DEXTERITY, 180);
+            if (gs(b, merc, STAT_MAXHP) < (3000 << 8)) ss(b, merc, STAT_MAXHP, 3000 << 8);
+            ss(b, merc, STAT_HP, gs(b, merc, STAT_MAXHP));
+            if (gs(b, merc, STAT_FIRE_RES) < 75) ss(b, merc, STAT_FIRE_RES, 75);
+            if (gs(b, merc, STAT_LTNG_RES) < 75) ss(b, merc, STAT_LTNG_RES, 75);
+            if (gs(b, merc, STAT_COLD_RES) < 75) ss(b, merc, STAT_COLD_RES, 75);
+            if (gs(b, merc, STAT_POIS_RES) < 75) ss(b, merc, STAT_POIS_RES, 75);
+            g_merc_idx = 0;
+            g_merc_next_tick = tq + 2;
+            LOG("modmenu: boosted merc to Lv 85 and queued endgame gear");
+        }
+    }
+    if (g_merc_idx >= 0 && g_merc_idx < 3 && alive && tq >= g_merc_next_tick) {
+        uint64_t merc = ((uint64_t (*)(uint64_t, uint64_t, int, int))(uintptr_t)(b + DA(0x6c3130)))(G, player, 7, 0);
+        if (!merc) {
+            g_merc_idx = -1;
+        } else {
+            int mcls = *(int32_t *)(uintptr_t)(merc + 4);
+            if (g_merc_idx == 0) {
+                equip_merc_slot(b, G, player, merc, "usk ", 345, 1); // Andariel's Visage (Helm)
+            } else if (g_merc_idx == 1) {
+                equip_merc_slot(b, G, player, merc, "uld ", 317, 3); // Leviathan (Body Armor)
+            } else {
+                // Match merc weapon class: Act 1 Rogue=271 (Windforce), Act 3/5=359/560/561 (Azurewrath), Act 2=338 (Reaper's Toll)
+                if (mcls == 271) equip_merc_slot(b, G, player, merc, "6lw ", 266, 4);
+                else if (mcls == 359 || mcls == 560 || mcls == 561) equip_merc_slot(b, G, player, merc, "7cr ", 301, 4);
+                else equip_merc_slot(b, G, player, merc, "7s8 ", 326, 4);
+            }
+            g_merc_idx++;
+            g_merc_next_tick = tq + 6;
+            if (g_merc_idx >= 3) {
+                g_merc_idx = -1;
+                LOG("modmenu: finished equipping endgame merc kit");
+            }
+        }
+    }
+
+        // 1. Build Preset: separate one-shot APPLY PRESET setup from Quick-Restart stat/hotbar restore
     int want_build = atomic_load(&g_active_build);
     int full_req   = atomic_exchange(&g_pending_full_setup, 0);
     if (want_build != g_applied_build || (full_req > 0 && full_req == want_build)) {

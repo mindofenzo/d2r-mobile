@@ -36,9 +36,13 @@ enum {
     DM_MOD_ACT_PACK_INSIGHT   = 13,
     DM_MOD_ACT_PACK_INFINITY  = 14,
     DM_MOD_ACT_PACK_RESPEC    = 15,
-    DM_MOD_ACT_DROP_UNIQUES   = 16,   // 3x random ilvl-99 uniques from 48-item pool
+    DM_MOD_ACT_DROP_UNIQUES   = 16,   // 3x random ilvl-110 uniques from 48-item pool
+    DM_MOD_ACT_REVERT_PRESET  = 17,   // Toggle-off revert: unequip all, wipe bag, reset Lv 1 & skills
+    DM_MOD_ACT_UNLOCK_ALL     = 18,   // Unlock Hell, all 5 Acts, Kashya Merc, Larzuk & key quests
+    DM_MOD_ACT_KIT_MERC       = 19,   // Level hired Merc to 85 & auto-equip endgame uniques (0x5b)
+    DM_MOD_ACT_DROP_SUNDER    = 20,   // Add matching elemental Sunder Charm to inventory
     DM_MOD_ACT_WARP_BASE      = 100,  // 100 + level_id (1..255)
-    DM_MOD_ACT_DROP_BUILD     = 500,  // 500 + build_id (1..16): drop build's signature gear
+    DM_MOD_ACT_DROP_BUILD     = 500,  // 500 + build_id (1..16): legacy drop build gear
     DM_MOD_ACT_SPAWN_BASE     = 1000, // 1000 + monster_class_id
 };
 
