@@ -1,14 +1,15 @@
-// In-app Android Mod Menu v3 backend for D2R Mobile.
+// In-app Android Mod Menu v3.1 backend for D2R Mobile.
 // Runs on the server tick (dm_modmenu_server_tick called from diag.c) and exposes
 // thread-safe atomic controls called from JNI (jni_android.c).
 //
-// v3 additions:
-//  - Auto-detect active character class (0=Ama .. 7=Warlock)
-//  - 16 one-tap Build Presets (2 per class x 8 classes): automatically applies maxed
-//    base skills/synergies, endgame gear stats/breakpoints/elemental pierce, and
-//    Enigma/CtA oskills with zero weapon swapping or respec required.
-//  - Full ilvl-99 item spawner (0x656780) for True 3x Random Uniques (48-item pool)
-//    and per-build signature gear drops.
+// v3.1 fixes:
+//  - Fixed God Mode / monster-loop freeze by using the verified 4-arg unit_align
+//    (0x5bc810) from dm_rift.c.
+//  - Fixed death-respawn softlock by never healing a dead player (mode 0 / 17 or HP <= 0).
+//  - Fixed 1-tap Build Presets on fresh characters: auto-boosts level to 85 (with endgame
+//    Str/Dex/Vit/Ene/HP/Mana floors) and grants/syncs preset skills + Teleport/BO via
+//    0x7bf010 on BOTH server and client player units so skills appear immediately in the
+//    skill tree and binding list.
 
 #include "dm_modmenu.h"
 #include "dm.h"
@@ -25,6 +26,10 @@
 
 // Standard D2R stat IDs (itemstatcost.txt)
 enum {
+    STAT_STRENGTH      = 0,
+    STAT_ENERGY        = 1,
+    STAT_DEXTERITY     = 2,
+    STAT_VITALITY      = 3,
     STAT_STATPTS       = 4,
     STAT_SKILLPTS      = 5,
     STAT_HP            = 6,
@@ -33,6 +38,8 @@ enum {
     STAT_MAXMANA       = 9,
     STAT_STAMINA       = 10,
     STAT_MAXSTAMINA    = 11,
+    STAT_LEVEL         = 12,
+    STAT_EXPERIENCE    = 13,
     STAT_GOLD          = 14,
     STAT_ED_MAX        = 17,
     STAT_ED_MIN        = 18,
@@ -151,7 +158,7 @@ typedef struct {
     int16_t fire_m, ltng_m, cold_m, pois_m;
     int16_t fire_p, ltng_p, cold_p, pois_p;
     int8_t grant_tp, grant_bo;
-    const char *drops[6]; // 4-char item codes (prefix 'U:' = unique ilvl99, 'N:' = normal rune/item)
+    const char *drops[12];
 } build_preset_t;
 
 static const build_preset_t k_builds[17] = {
@@ -161,100 +168,100 @@ static const build_preset_t k_builds[17] = {
     { 0, { 35, 24, 34, 14, 20, 33, 32, 0 },
       14, 65, 95, 65, 86,  95, 10, 1,  250, 60, 60, 180,
       0, 0, 0, 8, 8, 0,  0, 25, 0, 0,  0, 55, 0, 0,  1, 1,
-      { "U:ama ", "U:ci3 ", "U:umg ", "U:zvb ", "U:rin ", "U:amu " } },
+      { "U:ama ", "U:ci3 ", "U:zvb ", "U:xtb ", "U:rin ", "U:amu ", "N:r31 ", "N:r06 ", "N:r30 ", 0 } },
 
     // 2: Amazon - Multishot / Strafe Bowazon
     { 0, { 12, 26, 22, 9, 23, 33, 32, 0 },
       10, 0, 120, 85, 86,  95, 10, 1,  150, 60, 40, 150,
       350, 35, 75, 12, 8, 200,  0, 0, 0, 0,  0, 0, 0, 0,  1, 1,
-      { "U:6lw ", "U:ci2 ", "U:xtb ", "U:zvb ", "U:rin ", "U:amu " } },
+      { "U:6lw ", "U:usk ", "U:zvb ", "U:xtb ", "U:uvg ", "U:rin ", "U:amu ", "N:r01 ", "N:r12 ", "N:r14 ", "N:r28 ", 0 } },
 
     // 3: Sorceress - Blizzard Sorceress
     { 1, { 59, 45, 55, 39, 65, 42, 40, 54, 0 },
       16, 105, 0, 60, 86,  95, 10, 1,  300, 60, 60, 220,
       0, 0, 0, 0, 0, 0,  0, 0, 40, 0,  0, 0, 60, 0,  0, 1,
-      { "U:obf ", "U:uhm ", "U:uap ", "U:ulc ", "U:xtb ", "U:amu " } },
+      { "U:obf ", "U:uhm ", "U:xea ", "U:ulc ", "U:tgl ", "U:xtb ", "U:rin ", "U:amu ", "U:cm1 ", 0 } },
 
     // 4: Sorceress - ES Nova Sorceress
     { 1, { 48, 42, 63, 43, 58, 37, 54, 0 },
       15, 105, 0, 60, 86,  95, 10, 1,  500, 40, 120, 180,
       0, 0, 0, 0, 0, 0,  0, 25, 0, 0,  0, 70, 0, 0,  0, 1,
-      { "U:ci3 ", "U:xea ", "U:ulc ", "U:rin ", "U:rin ", "U:amu " } },
+      { "U:ci3 ", "U:xea ", "U:ulc ", "U:tgl ", "U:uvb ", "U:rin ", "U:amu ", "N:r30 ", "N:r23 ", "N:r30 ", "N:r24 ", 0 } },
 
     // 5: Necromancer - Summoner (Fishymancer)
     { 2, { 70, 69, 74, 66, 75, 89, 87, 68, 0 },
       18, 125, 0, 65, 86,  95, 10, 1,  300, 60, 60, 220,
       0, 0, 0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  1, 1,
-      { "U:9bw ", "U:nea ", "U:uap ", "U:ulc ", "U:uul ", "U:amu " } },
+      { "U:9bw ", "U:nea ", "U:uap ", "U:ulc ", "U:tgl ", "U:uul ", "U:rin ", "U:amu ", "N:r31 ", "N:r06 ", "N:r30 ", 0 } },
 
     // 6: Necromancer - Poison Nova Necro
     { 2, { 92, 83, 73, 91, 74, 75, 68, 0 },
       16, 125, 0, 65, 86,  95, 10, 1,  300, 60, 60, 180,
       0, 0, 0, 0, 0, 0,  0, 0, 0, 35,  0, 0, 0, 65,  1, 1,
-      { "U:7gw ", "U:nea ", "U:uap ", "U:ulc ", "U:rin ", "U:amu " } },
+      { "U:7gw ", "U:nea ", "U:uap ", "U:ulc ", "U:xtb ", "U:rin ", "U:amu ", "N:r31 ", "N:r06 ", "N:r30 ", 0 } },
 
     // 7: Paladin - Blessed Hammer (Hammerdin)
     { 3, { 112, 113, 115, 108, 117, 0 },
       16, 125, 0, 65, 86,  95, 15, 1,  300, 75, 75, 220,
       0, 0, 0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  1, 1,
-      { "U:uap ", "U:pa9 ", "U:ulc ", "U:xtb ", "U:rin ", "U:amu " } },
+      { "U:7dg ", "U:pa9 ", "U:uap ", "U:ulc ", "U:tgl ", "U:xtb ", "U:rin ", "U:amu ", "N:r18 ", "N:r26 ", "N:r21 ", "N:r10 " } },
 
     // 8: Paladin - FoH / Smiter Hybrid
     { 3, { 121, 101, 123, 117, 97, 122, 0 },
       14, 125, 75, 65, 86,  95, 15, 1,  300, 75, 75, 180,
       150, 75, 50, 12, 0, 150,  0, 20, 0, 0,  0, 35, 0, 0,  1, 1,
-      { "U:uap ", "U:pa9 ", "U:ulc ", "U:xhb ", "U:uvg ", "U:amu " } },
+      { "U:7ws ", "U:pa9 ", "U:uap ", "U:ulc ", "U:uvg ", "U:xhb ", "U:rin ", "U:amu ", "N:r31 ", "N:r06 ", "N:r30 ", 0 } },
 
     // 9: Barbarian - War Cry (Singer Barb)
     { 4, { 154, 146, 137, 130, 149, 155, 142, 153, 0 },
       16, 105, 0, 65, 86,  95, 10, 1,  500, 60, 100, 250,
       0, 0, 0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  1, 0,
-      { "U:baa ", "U:uap ", "U:ulc ", "U:xtb ", "U:rin ", "U:amu " } },
+      { "U:7dg ", "U:baa ", "U:ulc ", "U:tgl ", "U:xtb ", "U:rin ", "U:amu ", "N:r18 ", "N:r26 ", "N:r21 ", "N:r10 ", 0 } },
 
     // 10: Barbarian - Whirlwind / Berserk Barb
     { 4, { 151, 127, 152, 149, 155, 145, 153, 142, 0 },
       10, 0, 100, 75, 86,  95, 10, 1,  150, 60, 40, 180,
       400, 65, 85, 15, 10, 250,  0, 0, 0, 0,  0, 0, 0, 0,  1, 0,
-      { "U:baa ", "U:xhb ", "U:umc ", "U:uvg ", "U:rin ", "U:amu " } },
+      { "U:baa ", "U:umc ", "U:uvg ", "U:xhb ", "U:rin ", "U:amu ", "N:r05 ", "N:r03 ", "N:r28 ", "N:r23 ", "N:r08 ", 0 } },
 
     // 11: Druid - Wind Druid (Tornado / Hurricane)
     { 5, { 245, 250, 235, 240, 226, 247, 0 },
       16, 99, 0, 65, 86,  95, 10, 1,  300, 75, 75, 200,
       0, 0, 0, 0, 0, 0,  0, 0, 25, 0,  0, 0, 35, 0,  1, 1,
-      { "U:dra ", "U:uap ", "U:ulc ", "U:xtb ", "U:rin ", "U:amu " } },
+      { "U:7dg ", "U:dra ", "U:ulc ", "U:tgl ", "U:xtb ", "U:rin ", "U:amu ", "N:r18 ", "N:r26 ", "N:r21 ", "N:r10 ", 0 } },
 
     // 12: Druid - Fire Druid (Fissure / Armageddon)
     { 5, { 234, 249, 244, 229, 225, 226, 247, 0 },
       16, 99, 0, 65, 86,  95, 10, 1,  300, 75, 75, 180,
       0, 0, 0, 0, 0, 0,  35, 0, 0, 0,  60, 0, 0, 0,  1, 1,
-      { "U:dre ", "U:uap ", "U:ulc ", "U:xtb ", "U:rin ", "U:amu " } },
+      { "U:dre ", "U:ulc ", "U:tgl ", "U:xtb ", "U:rin ", "U:amu ", "N:r04 ", "N:r21 ", "N:r26 ", "N:r31 ", "N:r30 ", 0 } },
 
     // 13: Assassin - Lightning Trapsin
     { 6, { 271, 276, 261, 256, 267, 273, 264, 263, 0 },
       16, 102, 65, 75, 86,  95, 10, 1,  300, 60, 60, 200,
       0, 0, 0, 0, 0, 0,  0, 25, 0, 0,  0, 55, 0, 0,  1, 1,
-      { "U:ci3 ", "U:9tw ", "U:ulc ", "U:xtb ", "U:rin ", "U:amu " } },
+      { "U:9tw ", "U:ci3 ", "U:ulc ", "U:tgl ", "U:xtb ", "U:rin ", "U:amu ", "N:r31 ", "N:r06 ", "N:r30 ", 0 } },
 
     // 14: Assassin - Phoenix Strike (Mosaic Style)
     { 6, { 280, 269, 274, 259, 255, 267, 263, 264, 0 },
       14, 65, 100, 75, 86,  95, 10, 1,  250, 60, 60, 180,
       200, 60, 50, 15, 10, 200,  35, 35, 35, 0,  45, 45, 45, 0,  1, 1,
-      { "U:ci3 ", "U:9tw ", "U:ulc ", "U:xhb ", "U:rin ", "U:amu " } },
+      { "U:9tw ", "U:ci3 ", "U:ulc ", "U:xhb ", "U:rin ", "U:amu ", "N:r23 ", "N:r25 ", "N:r11 ", "N:r31 ", "N:r30 ", 0 } },
 
     // 15: Warlock - Echoing Strike / Hex Purge
     { 7, { 388, 389, 392, 385, 386, 384, 374, 377, 390 },
       14, 125, 85, 65, 86,  95, 10, 1,  300, 60, 60, 200,
       250, 40, 65, 12, 8, 200,  0, 0, 0, 0,  0, 0, 0, 0,  1, 1,
-      { "U:uap ", "U:ulc ", "U:xtb ", "U:rin ", "U:amu ", "U:cm1 " } },
+      { "U:72h ", "U:wac ", "U:uap ", "U:ulc ", "U:utb ", "U:rin ", "U:amu ", "N:r31 ", "N:r06 ", "N:r30 ", 0 } },
 
     // 16: Warlock - Apocalypse / Blood Boil Fire
     { 7, { 401, 398, 394, 380, 378, 379, 376, 386, 0 },
       16, 125, 0, 65, 86,  95, 10, 1,  400, 75, 75, 200,
       0, 0, 0, 0, 0, 0,  40, 0, 0, 0,  60, 0, 0, 0,  1, 1,
-      { "U:uap ", "U:ulc ", "U:xtb ", "U:rin ", "U:amu ", "U:cm1 " } },
+      { "U:7di ", "U:wae ", "U:6ws ", "U:ulc ", "U:utb ", "U:rin ", "U:amu ", "N:r31 ", "N:r06 ", "N:r30 ", 0 } },
 };
 
-// 48-item pool for True 3x Random Uniques (weapons, armor, helms, shields, belts, gloves, boots, jewelry, charms)
+// 48-item pool for True 3x Random Uniques
 static const char *const k_random_uniques[48] = {
     "uap ", "ci3 ", "uhm ", "ci2 ", "baa ", "dra ", "dre ", "usk ",
     "xea ", "uui ", "uar ", "xrs ", "pa9 ", "nea ", "uit ", "xsh ",
@@ -293,32 +300,63 @@ static inline void ss(uint8_t *b, uint64_t u, int stat, int val) {
     ss_layer(b, u, stat, val, 0);
 }
 
-static inline void add_stat_delta(uint8_t *b, uint64_t player, int stat, int delta) {
-    if (!delta) return;
-    int cur = gs(b, player, stat);
+static inline void add_stat_delta(uint8_t *b, uint64_t unit, int stat, int delta) {
+    if (!unit || !delta) return;
+    int cur = gs(b, unit, stat);
     int next = cur + delta;
     if (next < 0) next = 0;
-    ss(b, player, stat, next);
+    ss(b, unit, stat, next);
 }
 
-static inline void add_stat_layer_delta(uint8_t *b, uint64_t player, int stat, int layer, int delta) {
-    if (!delta) return;
-    int cur = gs_layer(b, player, stat, layer);
+static inline void add_stat_layer_delta(uint8_t *b, uint64_t unit, int stat, int layer, int delta) {
+    if (!unit || !delta) return;
+    int cur = gs_layer(b, unit, stat, layer);
     int next = cur + delta;
     if (next < 0) next = 0;
-    ss_layer(b, player, stat, next, layer);
+    ss_layer(b, unit, stat, next, layer);
 }
 
-// Friendly unit check (same helper as dm_rift.c / dm_bossrush.c)
+static inline uint64_t get_client_player(uint8_t *b, uint64_t server_player) {
+    uint32_t cid = *(volatile uint32_t *)(uintptr_t)(b + DA(0x2d20e4c));
+    if (!cid) return 0;
+    uint64_t cpl = ((uint64_t (*)(uint32_t))(uintptr_t)(b + DA(0x45f9d0)))(cid);
+    if (!cpl || cpl == server_player) return 0;
+    if (*(volatile uint32_t *)(uintptr_t)cpl != 0) return 0; // must be player unit (type 0)
+    return cpl;
+}
+
+// Ensure skill exists on unit's skill linked list [unit+0x100] using the game's
+// no-point-cost add-skill function 0x7bf010 (verified in dm_freetp.c) and set its level.
+static void set_unit_skill_level(uint8_t *b, uint64_t unit, int skill_id, int level) {
+    if (!unit || skill_id <= 0) return;
+    uint64_t sl = rd64(unit + 0x100);
+    if (!sl) return;
+    uint64_t found = 0;
+    for (uint64_t nd = rd64(sl), k = 0; nd && k < 512; nd = rd64(nd + 8), k++) {
+        uint64_t r = rd64(nd);
+        if (r && *(int16_t *)(uintptr_t)r == skill_id && *(int32_t *)(uintptr_t)(nd + 0x44) == -1) {
+            found = nd;
+            break;
+        }
+    }
+    if (!found && level > 0) {
+        found = ((uint64_t (*)(uint64_t, int))(uintptr_t)(b + DA(0x7bf010)))(unit, skill_id);
+    }
+    if (found) {
+        *(int32_t *)(uintptr_t)(found + 0x38) = level;
+    }
+}
+
+// Verified 4-argument unit_align from dm_rift.c:1013-1016 (0 = hostile, non-zero = friendly ally/merc)
 static int is_friendly_unit(uint8_t *b, uint64_t u) {
-    uint64_t sl = ((uint64_t (*)(uint64_t))(uintptr_t)(b + DA(0x5bc810)))(u);
-    if (!sl) return 0;
-    uint64_t a = rd64(sl + 0xd0), e = rd64(sl + 0xd8);
-    if (!a || e <= a || e - a > 0x2000) return 0;
-    for (uint64_t p = a; p < e; p += 8) {
-        uint64_t nd = rd64(p);
-        if (nd && *(uint32_t *)(uintptr_t)(nd + 0x20) == 0x69) {
-            return *(uint32_t *)(uintptr_t)(nd + 0x10) != 0;
+    uint64_t sl = rd64(u + 0x88);
+    if (!sl || !(*(uint32_t *)(uintptr_t)(sl + 0x1c) & 0x80000000u)) return 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint64_t n = rd64(sl + (pass ? 0xd8 : 0xd0)), k = 0; n && k < 512; n = rd64(n + 0x68), k++) {
+            if (*(uint32_t *)(uintptr_t)(n + 0x20) == 0x69) {
+                return ((int (*)(int, uint64_t, int, int))(uintptr_t)(b + DA(0x5bc810)))(
+                    *(uint8_t *)(uintptr_t)(u + 0x1bd), n, 0xac, 0) != 0;
+            }
         }
     }
     return 0;
@@ -337,7 +375,6 @@ static uint64_t game_tables(uint8_t *b, uint64_t G) {
     return rd64((uint64_t)(uintptr_t)(b + DA(0x2d64a18) + (uint64_t)(*(uint8_t *)(uintptr_t)(G + 0x106)) * 16));
 }
 
-// Drop item by 4-char code using basic quest-drop function (great for runes/tokens)
 static void drop_item_code(uint8_t *b, uint64_t G, uint64_t player, const char *code4, int quality) {
     uint32_t c = 0x20202020u;
     size_t len = strlen(code4);
@@ -346,8 +383,6 @@ static void drop_item_code(uint8_t *b, uint64_t G, uint64_t player, const char *
     ((uint64_t (*)(uint64_t, uint64_t, uint32_t, int))(uintptr_t)(b + DA(0x7c0b20)))(G, player, c, quality);
 }
 
-// Drop item at custom ilvl (e.g. ilvl 99 so elite uniques drop even in Normal Act 1!)
-// Uses the exact 0x656780 spawner verified in dm_rift.c.
 static void drop_item_ilvl(uint8_t *b, uint64_t G, uint64_t player, const char *code4, int quality, int ilvl) {
     uint64_t T = game_tables(b, G);
     uint64_t ix = T ? rd64(T + 0x258) : 0;
@@ -393,7 +428,6 @@ static void drop_item_ilvl(uint8_t *b, uint64_t G, uint64_t player, const char *
     ((uint64_t (*)(uint64_t, void *, int))(uintptr_t)(b + DA(0x656780)))(G, prm, 0);
 }
 
-// Spawn count monsters of class cls near the player
 static void spawn_monster_near(uint8_t *b, uint64_t G, uint64_t player, int cls, int count) {
     uint64_t pth = rd64(player + 0x38);
     if (!pth) return;
@@ -412,72 +446,83 @@ static void spawn_monster_near(uint8_t *b, uint64_t G, uint64_t player, int cls,
     }
 }
 
-// Apply or remove a build preset's stat bundle (sign = +1 to apply, -1 to remove)
-static void apply_build_stats(uint8_t *b, uint64_t player, int bid, int sign) {
-    if (bid < 1 || bid > 16) return;
+static void ensure_endgame_floor(uint8_t *b, uint64_t unit) {
+    if (!unit) return;
+    if (gs(b, unit, STAT_LEVEL) < 85) {
+        ss(b, unit, STAT_LEVEL, 85);
+        ss(b, unit, STAT_EXPERIENCE, 1097270785); // canonical D2R Lv 85 XP
+    }
+    if (gs(b, unit, STAT_STRENGTH) < 160) ss(b, unit, STAT_STRENGTH, 160);
+    if (gs(b, unit, STAT_DEXTERITY) < 140) ss(b, unit, STAT_DEXTERITY, 140);
+    if (gs(b, unit, STAT_VITALITY) < 300) ss(b, unit, STAT_VITALITY, 300);
+    if (gs(b, unit, STAT_ENERGY) < 80) ss(b, unit, STAT_ENERGY, 80);
+    if (gs(b, unit, STAT_MAXHP) < (1200 << 8)) ss(b, unit, STAT_MAXHP, 1200 << 8);
+    if (gs(b, unit, STAT_MAXMANA) < (600 << 8)) ss(b, unit, STAT_MAXMANA, 600 << 8);
+}
+
+static void apply_build_to_unit(uint8_t *b, uint64_t unit, int bid, int sign) {
+    if (!unit || bid < 1 || bid > 16) return;
     const build_preset_t *p = &k_builds[bid];
 
-    add_stat_delta(b, player, STAT_ALL_SKILLS,   sign * p->all_sk);
-    add_stat_delta(b, player, STAT_FCR,          sign * p->fcr);
-    add_stat_delta(b, player, STAT_IAS,          sign * p->ias);
-    add_stat_delta(b, player, STAT_FRW,          sign * p->frw);
-    add_stat_delta(b, player, STAT_FHR,          sign * p->fhr);
-    add_stat_delta(b, player, STAT_FIRE_RES,     sign * p->all_res);
-    add_stat_delta(b, player, STAT_LTNG_RES,     sign * p->all_res);
-    add_stat_delta(b, player, STAT_COLD_RES,     sign * p->all_res);
-    add_stat_delta(b, player, STAT_POIS_RES,     sign * p->all_res);
-    add_stat_delta(b, player, STAT_MAX_FIRE_RES, sign * p->max_res);
-    add_stat_delta(b, player, STAT_MAX_LTNG_RES, sign * p->max_res);
-    add_stat_delta(b, player, STAT_MAX_COLD_RES, sign * p->max_res);
-    add_stat_delta(b, player, STAT_MAX_POIS_RES, sign * p->max_res);
-    add_stat_delta(b, player, STAT_CBF,          sign * p->cbf);
-    add_stat_delta(b, player, STAT_MANA_REGEN,   sign * p->mana_reg);
-    add_stat_delta(b, player, STAT_MAXHP_PCT,    sign * p->hp_pct);
-    add_stat_delta(b, player, STAT_MAXMANA_PCT,  sign * p->mp_pct);
-    add_stat_delta(b, player, STAT_MAGIC_FIND,   sign * p->mf);
-    add_stat_delta(b, player, STAT_ED_MAX,       sign * p->ed_pct);
-    add_stat_delta(b, player, STAT_ED_MIN,       sign * p->ed_pct);
-    add_stat_delta(b, player, STAT_CRUSHING_BLOW,sign * p->cb);
-    add_stat_delta(b, player, STAT_DEADLY_STRIKE,sign * p->ds);
-    add_stat_delta(b, player, STAT_LIFE_LEECH,   sign * p->ll);
-    add_stat_delta(b, player, STAT_MANA_LEECH,   sign * p->ml);
-    add_stat_delta(b, player, STAT_AR_PCT,       sign * p->ar_pct);
-    add_stat_delta(b, player, STAT_FIRE_MASTERY, sign * p->fire_m);
-    add_stat_delta(b, player, STAT_LTNG_MASTERY, sign * p->ltng_m);
-    add_stat_delta(b, player, STAT_COLD_MASTERY, sign * p->cold_m);
-    add_stat_delta(b, player, STAT_POIS_MASTERY, sign * p->pois_m);
-    add_stat_delta(b, player, STAT_FIRE_PIERCE,  sign * p->fire_p);
-    add_stat_delta(b, player, STAT_LTNG_PIERCE,  sign * p->ltng_p);
-    add_stat_delta(b, player, STAT_COLD_PIERCE,  sign * p->cold_p);
-    add_stat_delta(b, player, STAT_POIS_PIERCE,  sign * p->pois_p);
+    if (sign > 0) ensure_endgame_floor(b, unit);
 
-    if (p->grant_tp) add_stat_layer_delta(b, player, STAT_OSKILL, SKILL_TELEPORT, sign * 1);
+    add_stat_delta(b, unit, STAT_ALL_SKILLS,   sign * p->all_sk);
+    add_stat_delta(b, unit, STAT_FCR,          sign * p->fcr);
+    add_stat_delta(b, unit, STAT_IAS,          sign * p->ias);
+    add_stat_delta(b, unit, STAT_FRW,          sign * p->frw);
+    add_stat_delta(b, unit, STAT_FHR,          sign * p->fhr);
+    add_stat_delta(b, unit, STAT_FIRE_RES,     sign * p->all_res);
+    add_stat_delta(b, unit, STAT_LTNG_RES,     sign * p->all_res);
+    add_stat_delta(b, unit, STAT_COLD_RES,     sign * p->all_res);
+    add_stat_delta(b, unit, STAT_POIS_RES,     sign * p->all_res);
+    add_stat_delta(b, unit, STAT_MAX_FIRE_RES, sign * p->max_res);
+    add_stat_delta(b, unit, STAT_MAX_LTNG_RES, sign * p->max_res);
+    add_stat_delta(b, unit, STAT_MAX_COLD_RES, sign * p->max_res);
+    add_stat_delta(b, unit, STAT_MAX_POIS_RES, sign * p->max_res);
+    add_stat_delta(b, unit, STAT_CBF,          sign * p->cbf);
+    add_stat_delta(b, unit, STAT_MANA_REGEN,   sign * p->mana_reg);
+    add_stat_delta(b, unit, STAT_MAXHP_PCT,    sign * p->hp_pct);
+    add_stat_delta(b, unit, STAT_MAXMANA_PCT,  sign * p->mp_pct);
+    add_stat_delta(b, unit, STAT_MAGIC_FIND,   sign * p->mf);
+    add_stat_delta(b, unit, STAT_ED_MAX,       sign * p->ed_pct);
+    add_stat_delta(b, unit, STAT_ED_MIN,       sign * p->ed_pct);
+    add_stat_delta(b, unit, STAT_CRUSHING_BLOW,sign * p->cb);
+    add_stat_delta(b, unit, STAT_DEADLY_STRIKE,sign * p->ds);
+    add_stat_delta(b, unit, STAT_LIFE_LEECH,   sign * p->ll);
+    add_stat_delta(b, unit, STAT_MANA_LEECH,   sign * p->ml);
+    add_stat_delta(b, unit, STAT_AR_PCT,       sign * p->ar_pct);
+    add_stat_delta(b, unit, STAT_FIRE_MASTERY, sign * p->fire_m);
+    add_stat_delta(b, unit, STAT_LTNG_MASTERY, sign * p->ltng_m);
+    add_stat_delta(b, unit, STAT_COLD_MASTERY, sign * p->cold_m);
+    add_stat_delta(b, unit, STAT_POIS_MASTERY, sign * p->pois_m);
+    add_stat_delta(b, unit, STAT_FIRE_PIERCE,  sign * p->fire_p);
+    add_stat_delta(b, unit, STAT_LTNG_PIERCE,  sign * p->ltng_p);
+    add_stat_delta(b, unit, STAT_COLD_PIERCE,  sign * p->cold_p);
+    add_stat_delta(b, unit, STAT_POIS_PIERCE,  sign * p->pois_p);
+
+    if (p->grant_tp) {
+        add_stat_layer_delta(b, unit, STAT_OSKILL, SKILL_TELEPORT, sign * 1);
+        if (sign > 0) set_unit_skill_level(b, unit, SKILL_TELEPORT, 1);
+    }
     if (p->grant_bo) {
-        add_stat_layer_delta(b, player, STAT_OSKILL, SKILL_BATTLE_ORDERS, sign * 6);
-        add_stat_layer_delta(b, player, STAT_OSKILL, SKILL_BATTLE_COMMAND, sign * 6);
+        add_stat_layer_delta(b, unit, STAT_OSKILL, SKILL_BATTLE_ORDERS, sign * 6);
+        add_stat_layer_delta(b, unit, STAT_OSKILL, SKILL_BATTLE_COMMAND, sign * 6);
+        if (sign > 0) {
+            set_unit_skill_level(b, unit, SKILL_BATTLE_ORDERS, 6);
+            set_unit_skill_level(b, unit, SKILL_BATTLE_COMMAND, 6);
+        }
     }
 
     for (int i = 0; i < 9 && p->skills[i] > 0; i++) {
-        add_stat_layer_delta(b, player, STAT_SINGLESKILL, p->skills[i], sign * 5);
+        add_stat_layer_delta(b, unit, STAT_SINGLESKILL, p->skills[i], sign * 5);
+        if (sign > 0) set_unit_skill_level(b, unit, p->skills[i], 20);
     }
+}
 
-    // When applying a preset that matches the player's class, set base skill levels directly
-    // on the native skill linked list [player+0x100] so full synergies activate immediately
-    // with zero respec required.
-    if (sign > 0 && (int)(*(volatile uint32_t *)(uintptr_t)(player + 4)) == (int)p->cls) {
-        uint64_t sl = rd64(player + 0x100);
-        uint64_t nd = sl ? rd64(sl) : 0;
-        for (int k = 0; nd && k < 512; k++, nd = rd64(nd + 8)) {
-            uint64_t r = rd64(nd);
-            if (!r || *(int32_t *)(uintptr_t)(nd + 0x44) != -1) continue;
-            int16_t sid = *(int16_t *)(uintptr_t)r;
-            int in_preset = 0;
-            for (int i = 0; i < 9 && p->skills[i] > 0; i++) {
-                if (p->skills[i] == sid) { in_preset = 1; break; }
-            }
-            *(int32_t *)(uintptr_t)(nd + 0x38) = in_preset ? 20 : 0;
-        }
-    }
+static void apply_build_stats(uint8_t *b, uint64_t player, int bid, int sign) {
+    apply_build_to_unit(b, player, bid, sign);
+    uint64_t cpl = get_client_player(b, player);
+    if (cpl) apply_build_to_unit(b, cpl, bid, sign);
 }
 
 static uint64_t tc_table(uint8_t *b, int v, uint64_t *n) {
@@ -693,14 +738,16 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
     int pcls = (int)(*(volatile uint32_t *)(uintptr_t)(player + 4));
     atomic_store(&g_player_class, (pcls >= 0 && pcls <= 7) ? pcls : 0);
     uint32_t tq = *(volatile uint32_t *)(uintptr_t)(G + 0x170);
+    uint32_t pmode = *(volatile uint32_t *)(uintptr_t)(player + 0xc);
+    int alive = (pmode != 0 && pmode != 17 && gs(b, player, STAT_HP) > 0);
 
-    // 1. One-tap Build Preset switching (auto-applies skills, synergies & endgame stats)
+    // 1. One-tap Build Preset switching (boosts Lv 85 floor, syncs skills to server & client)
     int want_build = atomic_load(&g_active_build);
     if (want_build != g_applied_build) {
         if (g_applied_build > 0) apply_build_stats(b, player, g_applied_build, -1);
         if (want_build > 0) {
             apply_build_stats(b, player, want_build, +1);
-            atomic_store(&g_pending_heal, 1);
+            if (alive) atomic_store(&g_pending_heal, 1);
             LOG("modmenu: applied build preset #%d (player class %d)", want_build, pcls);
         }
         g_applied_build = want_build;
@@ -708,7 +755,7 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
 
     // 2. Quick Warp
     int warp_lv = atomic_exchange(&g_pending_warp, 0);
-    if (warp_lv > 0) {
+    if (warp_lv > 0 && alive) {
         LOG("modmenu: warping player to level %d", warp_lv);
         ((void (*)(uint64_t, uint64_t, int, int))(uintptr_t)(b + DA(0x634000)))(G, player, warp_lv, 11);
         return;
@@ -716,7 +763,7 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
 
     // 3. Sandbox Boss / Mob Spawner
     int spawn_cls = atomic_exchange(&g_pending_spawn, 0);
-    if (spawn_cls > 0) {
+    if (spawn_cls > 0 && alive) {
         int count = (spawn_cls == 391) ? 5 : 1;
         spawn_monster_near(b, G, player, spawn_cls, count);
         LOG("modmenu: spawned class %d x%d", spawn_cls, count);
@@ -726,7 +773,7 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
     int drop_bid = atomic_exchange(&g_pending_drop_build, 0);
     if (drop_bid >= 1 && drop_bid <= 16) {
         const build_preset_t *bp = &k_builds[drop_bid];
-        for (int i = 0; i < 6 && bp->drops[i]; i++) {
+        for (int i = 0; i < 12 && bp->drops[i]; i++) {
             const char *spec = bp->drops[i];
             if (spec[0] == 'U' && spec[1] == ':') {
                 drop_item_ilvl(b, G, player, spec + 2, 7, 99);
@@ -797,7 +844,7 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
         }
     }
 
-    // 7. God Mode, Full Heal, Infinite Mana
+    // 7. God Mode, Full Heal, Infinite Mana (ONLY while alive so death respawn works cleanly)
     int god  = atomic_load(&g_god_mode);
     int mana = atomic_load(&g_inf_mana);
     int ohk  = atomic_load(&g_one_hit);
@@ -808,17 +855,18 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
         g_scaled_diff_lvl = diff;
     }
 
-    if (god || atomic_exchange(&g_pending_heal, 0)) {
+    int want_heal = atomic_exchange(&g_pending_heal, 0);
+    if (alive && (god || want_heal)) {
         int max_hp = gs(b, player, STAT_MAXHP);
         if (max_hp > 0 && gs(b, player, STAT_HP) < max_hp) ss(b, player, STAT_HP, max_hp);
         int max_st = gs(b, player, STAT_MAXSTAMINA);
         if (max_st > 0 && gs(b, player, STAT_STAMINA) < max_st) ss(b, player, STAT_STAMINA, max_st);
-        if (!god) {
+        if (want_heal) {
             int max_mp = gs(b, player, STAT_MAXMANA);
             if (max_mp > 0 && gs(b, player, STAT_MANA) < max_mp) ss(b, player, STAT_MANA, max_mp);
         }
     }
-    if (mana) {
+    if (alive && mana) {
         int max_mp = gs(b, player, STAT_MAXMANA);
         if (max_mp > 0 && gs(b, player, STAT_MANA) < max_mp) ss(b, player, STAT_MANA, max_mp);
     }
@@ -906,6 +954,11 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
     if (g_applied_tp < 0) g_applied_tp = 0;
     if (want_tp != g_applied_tp) {
         add_stat_layer_delta(b, player, STAT_OSKILL, SKILL_TELEPORT, want_tp - g_applied_tp);
+        if (want_tp) {
+            set_unit_skill_level(b, player, SKILL_TELEPORT, 1);
+            uint64_t cpl = get_client_player(b, player);
+            if (cpl) set_unit_skill_level(b, cpl, SKILL_TELEPORT, 1);
+        }
         g_applied_tp = want_tp;
     }
 
@@ -914,6 +967,15 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
     if (want_bo != g_applied_bo) {
         add_stat_layer_delta(b, player, STAT_OSKILL, SKILL_BATTLE_ORDERS, want_bo - g_applied_bo);
         add_stat_layer_delta(b, player, STAT_OSKILL, SKILL_BATTLE_COMMAND, want_bo - g_applied_bo);
+        if (want_bo) {
+            set_unit_skill_level(b, player, SKILL_BATTLE_ORDERS, 6);
+            set_unit_skill_level(b, player, SKILL_BATTLE_COMMAND, 6);
+            uint64_t cpl = get_client_player(b, player);
+            if (cpl) {
+                set_unit_skill_level(b, cpl, SKILL_BATTLE_ORDERS, 6);
+                set_unit_skill_level(b, cpl, SKILL_BATTLE_COMMAND, 6);
+            }
+        }
         g_applied_bo = want_bo;
     }
 
