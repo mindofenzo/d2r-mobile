@@ -1,4 +1,4 @@
-// In-app Android Mod Menu v6.1 backend for D2R Mobile (AI Squad + Formation + Merc Roles/Auras).
+// In-app Android Mod Menu v6.2 backend for D2R Mobile (AI Squad + Formation + Merc Roles/Auras).
 // Runs on the server tick (dm_modmenu_server_tick called from diag.c) and exposes
 // thread-safe atomic controls called from JNI (jni_android.c).
 //
@@ -52,6 +52,8 @@ enum {
     STAT_GOLD          = 14,
     STAT_ED_MAX        = 17,
     STAT_ED_MIN        = 18,
+    STAT_MIN_DMG       = 21,
+    STAT_MAX_DMG       = 22,
     STAT_MANA_REGEN    = 27,
     STAT_DAMAGE_REDUCED = 36,
     STAT_FIRE_RES      = 39,
@@ -115,6 +117,16 @@ enum {
     SKILL_DIRE_WOLF          = 237,
     SKILL_GRIZZLY            = 247,
     SKILL_SHADOW_MASTER      = 279,
+    SKILL_SKELETAL_MAGE      = 80,
+    SKILL_REVIVE             = 95,
+    SKILL_LIGHTNING_SENTRY   = 271,
+    SKILL_MIND_BLAST         = 273,
+    SKILL_DRAGON_FLIGHT      = 275,
+    SKILL_DEATH_SENTRY       = 276,
+    SKILL_PHOENIX_STRIKE     = 280,
+    SKILL_SUMMON_GOATMAN     = 375,
+    SKILL_SUMMON_TAINTED     = 376,
+    SKILL_SUMMON_DEFILER     = 377,
 };
 
 // Atomic settings written from UI thread, read on server tick
@@ -981,13 +993,14 @@ static void step_full_map_reveal(uint8_t *b, uint64_t G, uint64_t player, uint32
     uint64_t lv = r2 ? rd64(r2 + 0x90) : 0;
     if (!lv) return;
 
+    // Fix: ver == 0 is valid (Classic/LoD); dm_world.c checks ver >= 0, not ver >= 1
     int ver = (int)(*(volatile uint8_t *)(uintptr_t)(G + 0x106));
-    if (ver < 1 || ver > 3) return;
+    if (ver < 0 || ver > 3) return;
 
     if (lv != g_mr_lv_seen) {
         g_mr_lv_seen = lv;
         g_mr_next_room = 0;
-        g_mr_start_tick = tq + 20;
+        g_mr_start_tick = tq + 15;
         return;
     }
     if (lv == g_mr_lv_done || tq < g_mr_start_tick) return;
@@ -1002,19 +1015,19 @@ static void step_full_map_reveal(uint8_t *b, uint64_t G, uint64_t player, uint32
     uint64_t cb = map ? rd64(map + 0x838) : 0;
     if (!cb) return;
 
-    uint64_t r = g_mr_next_room ? g_mr_next_room : rd64(lv + 0x10);
-    int budget = 16;
-    while (r && budget-- > 0) {
+    // Reveal the entire level's rooms in one clean pass (same order as dm_world.c:638-641)
+    int revealed = 0, total = 0;
+    for (uint64_t r = rd64(lv + 0x10); r && total < 4096; r = rd64(r + 0x48), total++) {
         ((void (*)(int, uint64_t))(uintptr_t)(b + DA(0x52dcc0)))(ver, r);
         uint64_t ar = rd64(r + 0x58);
-        if (ar) ((void (*)(uint64_t))(uintptr_t)cb)(ar);
-        r = rd64(r + 0x48);
+        if (ar) {
+            ((void (*)(uint64_t))(uintptr_t)cb)(ar);
+            revealed++;
+        }
     }
-    g_mr_next_room = r;
-    if (!r) {
-        g_mr_lv_done = lv;
-        LOG("modmenu: full map revealed for level %u", lvno);
-    }
+    g_mr_lv_done = lv;
+    g_mr_next_room = 0;
+    LOG("modmenu: full map revealed for level %u (ver=%d, %d/%d rooms)", lvno, ver, revealed, total);
 }
 
 // Re-ensure active preset/toggle oskills (Teleport / BO / BC) stay attached to both server & client player
@@ -1336,39 +1349,91 @@ static uint64_t ensure_skill_node_lv(uint8_t *b, uint64_t unit, int skill_id, in
     return n;
 }
 
-// Verified from dm_autobuff.c:260-262: cast a skill on the server right-hand slot and immediately restore
-static int cast_squad_skill(uint8_t *b, uint64_t G, uint64_t player, int skill_id, int dx, int dy) {
-    int px = 0, py = 0;
-    if (!unit_xy_pos(player, &px, &py)) return 0;
+// Verified from dm_autobuff.c:260-262: cast a skill at exact world (tx, ty) on server right-hand slot and restore
+static int cast_skill_at_xy(uint8_t *b, uint64_t G, uint64_t player, int skill_id, int lv, int tx, int ty) {
     uint64_t sl = rd64(player + 0x100);
     if (!sl) return 0;
-    uint64_t node = ensure_skill_node_lv(b, player, skill_id, 20);
+    uint64_t node = ensure_skill_node_lv(b, player, skill_id, lv);
     if (!node) return 0;
 
-    // Ensure enough Mana so the game never refuses or plays an out-of-mana voice line
     int max_mp = gs(b, player, STAT_MAXMANA);
-    if (max_mp < (200 << 8)) { ss(b, player, STAT_MAXMANA, 200 << 8); max_mp = 200 << 8; }
-    if (gs(b, player, STAT_MANA) < (150 << 8)) ss(b, player, STAT_MANA, max_mp);
+    if (max_mp < (250 << 8)) { ss(b, player, STAT_MAXMANA, 250 << 8); max_mp = 250 << 8; }
+    if (gs(b, player, STAT_MANA) < (180 << 8)) ss(b, player, STAT_MANA, max_mp);
 
     uint64_t old_r = rd64(sl + 0x10);
     *(uint64_t *)(uintptr_t)(sl + 0x10) = node;
     int rc = ((int (*)(uint64_t, uint64_t, int, int, int, uint64_t))(uintptr_t)(b + DA(0x6e77f0)))(
-        G, player, px + dx, py + dy, 1, node);
+        G, player, tx, ty, 1, node);
     *(uint64_t *)(uintptr_t)(sl + 0x10) = old_r;
     return rc;
+}
+
+static int cast_squad_skill(uint8_t *b, uint64_t G, uint64_t player, int skill_id, int dx, int dy) {
+    int px = 0, py = 0;
+    if (!unit_xy_pos(player, &px, &py)) return 0;
+    // Before summoning Shadow Master, attach Assassin skill nodes so she casts Lightning/Death Sentry, Mind Blast & Dragon Flight!
+    if (skill_id == SKILL_SHADOW_MASTER) {
+        ensure_skill_node_lv(b, player, SKILL_LIGHTNING_SENTRY, 25);
+        ensure_skill_node_lv(b, player, SKILL_DEATH_SENTRY, 25);
+        ensure_skill_node_lv(b, player, SKILL_MIND_BLAST, 20);
+        ensure_skill_node_lv(b, player, SKILL_DRAGON_FLIGHT, 20);
+        ensure_skill_node_lv(b, player, SKILL_PHOENIX_STRIKE, 25);
+    }
+    return cast_skill_at_xy(b, G, player, skill_id, 40, px + dx, py + dy);
+}
+
+// Find nearest living hostile monster (or dead corpse if find_corpse==1) on the player's current level
+static uint64_t find_nearby_monster(uint64_t b_ptr, uint64_t G, uint64_t player, int max_dist, int find_corpse, int *ox, int *oy) {
+    uint8_t *b = (uint8_t *)(uintptr_t)b_ptr;
+    int px = 0, py = 0;
+    uint64_t plv = unit_level_ptr(player);
+    if (!plv || !unit_xy_pos(player, &px, &py)) return 0;
+
+    uint64_t best = 0;
+    int best_d = max_dist + 1;
+    for (int bucket = 0; bucket < 128; bucket++) {
+        for (uint64_t u = rd64(G + 0x2230 + 1 * 0x400 + 8 * (uint64_t)bucket); u; u = rd64(u + 0x158)) {
+            uint32_t md = *(volatile uint32_t *)(uintptr_t)(u + 0xc);
+            if (find_corpse) {
+                if (md != 12) continue;
+            } else {
+                if (md == 0 || md == 12) continue;
+                if (is_friendly_unit(b, u)) continue;
+            }
+            if (unit_level_ptr(u) != plv) continue;
+            int ux = 0, uy = 0;
+            if (!unit_xy_pos(u, &ux, &uy)) continue;
+            int d = abs(ux - px) + abs(uy - py);
+            if (d < best_d) {
+                best_d = d;
+                best = u;
+                if (ox) *ox = ux;
+                if (oy) *oy = uy;
+            }
+        }
+    }
+    return best;
 }
 
 static void queue_squad_summon(int mode, int stance, uint32_t tq) {
     int spirit = (stance == 1) ? SKILL_HEART_OF_WOLVERINE : SKILL_OAK_SAGE;
     int golem  = (stance == 2) ? SKILL_CLAY_GOLEM : SKILL_FIRE_GOLEM;
     int n = 0;
-    // Core 4-Hero Squad: AI Assassin (Shadow Master), AI Amazon (Valkyrie), Bruiser Tank (Grizzly), Aura Spirit
-    g_sq_queue[n++] = SKILL_SHADOW_MASTER;
-    g_sq_queue[n++] = SKILL_VALKYRIE;
-    g_sq_queue[n++] = SKILL_GRIZZLY;
-    g_sq_queue[n++] = spirit;
-    if (mode == 2) {
-        // Full Pack / Zoo: add Golem + 3x Dire Wolves + 5x Ravens
+    if (mode == 1) {
+        // Skill-Casting Hero Squad: Shadow Master (traps/Mind Blast), Valkyrie, Warlock Tainted (lightning orbs), Defiler, Spirit, 2x Elemental Mages
+        g_sq_queue[n++] = SKILL_SHADOW_MASTER;
+        g_sq_queue[n++] = SKILL_SUMMON_TAINTED;
+        g_sq_queue[n++] = SKILL_SUMMON_DEFILER;
+        g_sq_queue[n++] = SKILL_VALKYRIE;
+        g_sq_queue[n++] = spirit;
+        g_sq_queue[n++] = SKILL_SKELETAL_MAGE;
+        g_sq_queue[n++] = SKILL_SKELETAL_MAGE;
+    } else if (mode == 2) {
+        // Full Pack / Zoo: Hero Squad + Grizzly + Golem + 3x Dire Wolves + 4x Ravens
+        g_sq_queue[n++] = SKILL_SHADOW_MASTER;
+        g_sq_queue[n++] = SKILL_VALKYRIE;
+        g_sq_queue[n++] = SKILL_GRIZZLY;
+        g_sq_queue[n++] = spirit;
         g_sq_queue[n++] = golem;
         g_sq_queue[n++] = SKILL_DIRE_WOLF;
         g_sq_queue[n++] = SKILL_DIRE_WOLF;
@@ -1377,7 +1442,23 @@ static void queue_squad_summon(int mode, int stance, uint32_t tq) {
         g_sq_queue[n++] = SKILL_RAVEN;
         g_sq_queue[n++] = SKILL_RAVEN;
         g_sq_queue[n++] = SKILL_RAVEN;
-        g_sq_queue[n++] = SKILL_RAVEN;
+    } else if (mode == 3) {
+        // Demon & Elemental Caster Squad: Tainted (lightning), Defiler, Goatman, Fire Golem, 4x Skeletal Mages
+        g_sq_queue[n++] = SKILL_SUMMON_TAINTED;
+        g_sq_queue[n++] = SKILL_SUMMON_DEFILER;
+        g_sq_queue[n++] = SKILL_SUMMON_GOATMAN;
+        g_sq_queue[n++] = SKILL_FIRE_GOLEM;
+        g_sq_queue[n++] = SKILL_SKELETAL_MAGE;
+        g_sq_queue[n++] = SKILL_SKELETAL_MAGE;
+        g_sq_queue[n++] = SKILL_SKELETAL_MAGE;
+        g_sq_queue[n++] = SKILL_SKELETAL_MAGE;
+    } else if (mode == 4) {
+        // Recruit Fallen Enemies (Revive x5 on nearby enemy corpses — keeps all their monster skills!)
+        g_sq_queue[n++] = SKILL_REVIVE;
+        g_sq_queue[n++] = SKILL_REVIVE;
+        g_sq_queue[n++] = SKILL_REVIVE;
+        g_sq_queue[n++] = SKILL_REVIVE;
+        g_sq_queue[n++] = SKILL_REVIVE;
     }
     g_sq_len = n;
     g_sq_idx = 0;
@@ -1476,8 +1557,12 @@ static void pump_squad_stats_and_aura(uint8_t *b, uint64_t G, uint64_t player) {
                 floor_stat(b, u, STAT_LTNG_RES, target_res);
                 floor_stat(b, u, STAT_COLD_RES, target_res);
                 floor_stat(b, u, STAT_POIS_RES, target_res);
-                floor_stat(b, u, STAT_ED_MIN, (stance == 1) ? 300 : 200);
-                floor_stat(b, u, STAT_ED_MAX, (stance == 1) ? 300 : 200);
+                floor_stat(b, u, STAT_ED_MIN, (stance == 1) ? 350 : 250);
+                floor_stat(b, u, STAT_ED_MAX, (stance == 1) ? 350 : 250);
+                floor_stat(b, u, STAT_MIN_DMG, (stance == 1) ? 500 : 350);
+                floor_stat(b, u, STAT_MAX_DMG, (stance == 1) ? 750 : 500);
+                floor_stat(b, u, STAT_ALL_SKILLS, 15);
+                floor_stat(b, u, STAT_FCR, 100);
                 floor_stat(b, u, STAT_CBF, 1);
 
                 if (stance == 1) { // Vanguard: fast & lethal
@@ -1742,6 +1827,8 @@ void dm_modmenu_action(int action) {
         case DM_MOD_ACT_SUMMON_FULL_PACK:  atomic_store(&g_pending_squad_summon, 2); break;
         case DM_MOD_ACT_REGROUP_SQUAD:     atomic_store(&g_pending_squad_regroup, 1); break;
         case DM_MOD_ACT_MONSTER_RIOT:      atomic_store(&g_pending_riot, 1); break;
+        case DM_MOD_ACT_SUMMON_DEMON_SQUAD: atomic_store(&g_pending_squad_summon, 3); break;
+        case DM_MOD_ACT_REVIVE_ENEMIES:    atomic_store(&g_pending_squad_summon, 4); break;
         case DM_MOD_ACT_PACK_ENIGMA:
         case DM_MOD_ACT_PACK_SPIRIT:
         case DM_MOD_ACT_PACK_INSIGHT:
@@ -1970,7 +2057,16 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
                 { 2, 0 }, { -2, 0 }, { 0, 2 }, { 0, -2 }, { 2, 2 }, { -2, 2 }, { 2, -2 }, { -2, -2 }
             };
             int sk = g_sq_queue[g_sq_idx];
-            cast_squad_skill(b, G, player, sk, k_sq_off[g_sq_idx & 7][0], k_sq_off[g_sq_idx & 7][1]);
+            if (sk == SKILL_REVIVE) {
+                int cx = 0, cy = 0;
+                if (find_nearby_monster((uint64_t)(uintptr_t)b, G, player, 35, 1, &cx, &cy)) {
+                    cast_skill_at_xy(b, G, player, SKILL_REVIVE, 35, cx, cy);
+                } else {
+                    g_sq_idx = g_sq_len; // no more corpses nearby
+                }
+            } else {
+                cast_squad_skill(b, G, player, sk, k_sq_off[g_sq_idx & 7][0], k_sq_off[g_sq_idx & 7][1]);
+            }
             g_sq_idx++;
             g_sq_next_tick = tq + 10;
             g_sq_wait_start = tq;
@@ -2011,14 +2107,20 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
         g_applied_no_clip = 0;
     }
 
-    // 1a-2d. Chaos Mode / 1-Tap Monster Riot (Lv 30 Confuse so enemies attack each other!)
+    // 1a-2d. Chaos Mode / 1-Tap Monster Riot: cast Lv 40 Confuse directly onto nearest hostile pack!
     int riot_req = atomic_exchange(&g_pending_riot, 0);
     int chaos_on = atomic_load(&g_chaos_mode);
-    if (alive && (riot_req || (chaos_on && tq >= g_last_chaos_tick + 100 && pmode == 1))) {
-        ensure_skill_node_lv(b, player, SKILL_CONFUSE, 30);
-        cast_squad_skill(b, G, player, SKILL_CONFUSE, 0, 0);
-        g_last_chaos_tick = tq;
-        if (riot_req) LOG("modmenu: triggered Monster Riot (Lv 30 Confuse)");
+    if (alive && (riot_req || (chaos_on && tq >= g_last_chaos_tick + 50 && (pmode == 1 || pmode == 5)))) {
+        int mx = 0, my = 0;
+        if (find_nearby_monster((uint64_t)(uintptr_t)b, G, player, 45, 0, &mx, &my)) {
+            cast_skill_at_xy(b, G, player, SKILL_CONFUSE, 40, mx, my);
+            g_last_chaos_tick = tq;
+            if (riot_req) LOG("modmenu: triggered Monster Riot (Lv 40 Confuse at %d,%d)", mx, my);
+        } else if (riot_req) {
+            int px = 0, py = 0;
+            if (unit_xy_pos(player, &px, &py)) cast_skill_at_xy(b, G, player, SKILL_CONFUSE, 40, px, py);
+            g_last_chaos_tick = tq;
+        }
     }
     if (alive && (tq % 20 == 0)) {
         pump_squad_stats_and_aura(b, G, player);
@@ -2027,7 +2129,8 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
     // 1a-3. Full Map Reveal (Maphack) when toggled ON
     if (alive && atomic_load(&g_map_reveal)) {
         step_full_map_reveal(b, G, player, tq);
-    } else if (g_mr_lv_done) {
+    } else if (g_mr_lv_done || g_mr_lv_seen) {
+        g_mr_lv_seen = 0;
         g_mr_lv_done = 0;
         g_mr_next_room = 0;
     }

@@ -49,10 +49,12 @@ enum {
     DM_MOD_ACT_UNLOCK_ALL         = 18,   // Unlock Hell, all 5 Acts, Kashya Merc, Waypoints & progression
     DM_MOD_ACT_KIT_MERC           = 19,   // Level hired Merc to 85 & auto-equip endgame uniques (0x5b)
     DM_MOD_ACT_DROP_SUNDER        = 20,   // Add matching elemental Sunder Charm to inventory
-    DM_MOD_ACT_SUMMON_HERO_SQUAD  = 21,   // 1-tap summon AI Hero Squad (Shadow Master, Valkyrie, Grizzly, Spirit)
-    DM_MOD_ACT_SUMMON_FULL_PACK   = 22,   // 1-tap summon Full Pack / Zoo (Hero Squad + 3x Dire Wolves + 5x Ravens + Golem)
+    DM_MOD_ACT_SUMMON_HERO_SQUAD  = 21,   // 1-tap summon Skill-Caster Hero Squad (Lv40 Shadow Master w/ traps, Valk, 3x Mages, Spirit)
+    DM_MOD_ACT_SUMMON_FULL_PACK   = 22,   // 1-tap summon Full Pack / Zoo (+ Grizzly, 3x Dire Wolves, 5x Ravens, Fire Golem)
     DM_MOD_ACT_REGROUP_SQUAD      = 23,   // 1-tap snap Merc & all squadmates into formation around player
-    DM_MOD_ACT_MONSTER_RIOT       = 24,   // 1-tap cast Lv 30 Confuse so nearby enemies fight each other
+    DM_MOD_ACT_MONSTER_RIOT       = 24,   // 1-tap cast Lv 40 Confuse directly onto nearest enemy pack
+    DM_MOD_ACT_SUMMON_DEMON_SQUAD = 25,   // 1-tap summon Warlock Demon & Caster Squad (Tainted, Defiler, Goatman, 3x Mages)
+    DM_MOD_ACT_REVIVE_ENEMIES     = 26,   // 1-tap cast Lv 35 Revive on nearby slain enemies to recruit them with their skills
     DM_MOD_ACT_WARP_BASE          = 100,  // 100 + level_id (1..255)
     DM_MOD_ACT_DROP_BUILD         = 500,  // 500 + build_id (1..16): legacy drop build gear
     DM_MOD_ACT_SPAWN_BASE         = 1000, // 1000 + monster_class_id (hostile)
