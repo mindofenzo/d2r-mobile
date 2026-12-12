@@ -15,7 +15,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 /**
- * In-app floating mod menu overlay v6.2 for D2R Mobile (non-root, no SYSTEM_ALERT_WINDOW required).
+ * In-app floating mod menu overlay v6.3 for D2R Mobile (non-root, no SYSTEM_ALERT_WINDOW required).
  * Renders a draggable "MOD" pill over the game surface and expands into a 5-tab Diablo-styled
  * control panel (Presets, Squad, Hero, Loot, World) wired directly to dm/host/dm_modmenu.c via JNI.
  */
@@ -69,6 +69,7 @@ final class ModMenuOverlay extends FrameLayout {
     private static final int ACT_MONSTER_RIOT      = 24;
     private static final int ACT_SUMMON_DEMON_SQUAD = 25;
     private static final int ACT_REVIVE_ENEMIES     = 26;
+    private static final int ACT_DISMISS_SQUAD      = 27;
     private static final int ACT_WARP_BASE         = 100;
     private static final int ACT_DROP_BUILD    = 500;
     private static final int ACT_SPAWN_BASE    = 1000;
@@ -257,7 +258,7 @@ final class ModMenuOverlay extends FrameLayout {
         header.setPadding(0, 0, 0, dp(6));
 
         TextView title = new TextView(ctx);
-        title.setText("D2R MOD MENU v6.2");
+        title.setText("D2R MOD MENU v6.3");
         title.setTextColor(0xFFF0CE82);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -394,10 +395,17 @@ final class ModMenuOverlay extends FrameLayout {
                 "Summoning Lv 40 Caster Hero Squad (Trap Shadow Master, Tainted, Defiler, Valk, Mages & Spirit)!",
                 "Call Full Pack (Zoo)", ACT_SUMMON_FULL_PACK,
                 "Summoning Full Pack (Hero Squad + 3x Dire Wolves, 5x Ravens & Golem)!"), rowLp());
-        TextView regroupNowBtn = makeActionBtn("Regroup Squad Formation", ACT_REGROUP_SQUAD,
+        TextView regroupNowBtn = makeActionBtn("Regroup Formation", ACT_REGROUP_SQUAD,
                 "Snapped Merc & all squadmates into formation around you!");
         regroupNowBtn.setBackground(makeBox(0xFF282218, 0xFFE8B95B, dp(8), dp(1)));
-        squadTab.addView(regroupNowBtn, rowLp());
+        TextView dismissBtn = makeActionBtn("Dismiss Squad", ACT_DISMISS_SQUAD,
+                "Dismissed all summoned squadmates (Merc kept safe)!");
+        dismissBtn.setTextColor(0xFFFF9B8A);
+        LinearLayout sqCtrlRow = new LinearLayout(ctx);
+        sqCtrlRow.setOrientation(LinearLayout.HORIZONTAL);
+        sqCtrlRow.addView(regroupNowBtn, halfWidthLp(dp(4)));
+        sqCtrlRow.addView(dismissBtn, halfWidthLp(0));
+        squadTab.addView(sqCtrlRow, rowLp());
 
         squadTab.addView(makeSectionLabel("ENEMY & DEMON CASTER SQUAD"));
         squadTab.addView(makeButtonPair(ctx,
