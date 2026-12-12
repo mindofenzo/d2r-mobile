@@ -15,7 +15,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 /**
- * In-app floating mod menu overlay v6.1 for D2R Mobile (non-root, no SYSTEM_ALERT_WINDOW required).
+ * In-app floating mod menu overlay v6.2 for D2R Mobile (non-root, no SYSTEM_ALERT_WINDOW required).
  * Renders a draggable "MOD" pill over the game surface and expands into a 5-tab Diablo-styled
  * control panel (Presets, Squad, Hero, Loot, World) wired directly to dm/host/dm_modmenu.c via JNI.
  */
@@ -67,6 +67,8 @@ final class ModMenuOverlay extends FrameLayout {
     private static final int ACT_SUMMON_FULL_PACK  = 22;
     private static final int ACT_REGROUP_SQUAD     = 23;
     private static final int ACT_MONSTER_RIOT      = 24;
+    private static final int ACT_SUMMON_DEMON_SQUAD = 25;
+    private static final int ACT_REVIVE_ENEMIES     = 26;
     private static final int ACT_WARP_BASE         = 100;
     private static final int ACT_DROP_BUILD    = 500;
     private static final int ACT_SPAWN_BASE    = 1000;
@@ -255,7 +257,7 @@ final class ModMenuOverlay extends FrameLayout {
         header.setPadding(0, 0, 0, dp(6));
 
         TextView title = new TextView(ctx);
-        title.setText("D2R MOD MENU v6.1");
+        title.setText("D2R MOD MENU v6.2");
         title.setTextColor(0xFFF0CE82);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -381,7 +383,7 @@ final class ModMenuOverlay extends FrameLayout {
         LinearLayout squadTab = makeTabBody(ctx);
         squadTab.addView(makeSectionLabel("AI PARTY SUMMONER (WORKS ON ANY CLASS)"));
         TextView sqHint = new TextView(ctx);
-        sqHint.setText("Summons Lv 20 cross-class AI allies without using your hotbar slots. Stand still ~2s while casting.");
+        sqHint.setText("Summons Lv 40 skill-casting AI allies (traps, lightning, spells) without using hotbar slots. Stand still ~2s.");
         sqHint.setTextColor(0xFFB5A592);
         sqHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
         sqHint.setPadding(0, 0, 0, dp(4));
@@ -389,7 +391,7 @@ final class ModMenuOverlay extends FrameLayout {
 
         squadTab.addView(makeButtonPair(ctx,
                 "Call Hero Squad", ACT_SUMMON_HERO_SQUAD,
-                "Summoning AI Hero Squad (Shadow Master, Valkyrie, Grizzly & Spirit)!",
+                "Summoning Lv 40 Caster Hero Squad (Trap Shadow Master, Tainted, Defiler, Valk, Mages & Spirit)!",
                 "Call Full Pack (Zoo)", ACT_SUMMON_FULL_PACK,
                 "Summoning Full Pack (Hero Squad + 3x Dire Wolves, 5x Ravens & Golem)!"), rowLp());
         TextView regroupNowBtn = makeActionBtn("Regroup Squad Formation", ACT_REGROUP_SQUAD,
@@ -397,15 +399,12 @@ final class ModMenuOverlay extends FrameLayout {
         regroupNowBtn.setBackground(makeBox(0xFF282218, 0xFFE8B95B, dp(8), dp(1)));
         squadTab.addView(regroupNowBtn, rowLp());
 
-        squadTab.addView(makeSectionLabel("RECRUIT FRIENDLY BOSSES TO SQUAD"));
+        squadTab.addView(makeSectionLabel("ENEMY & DEMON CASTER SQUAD"));
         squadTab.addView(makeButtonPair(ctx,
-                "Ally: Uber Diablo", ACT_ALLY_BASE + 333, "Recruited Friendly Uber Diablo to your squad!",
-                "Ally: Baal", ACT_ALLY_BASE + 544, "Recruited Friendly Baal to your squad!"), rowLp());
-        squadTab.addView(makeButtonPair(ctx,
-                "Ally: Mephisto", ACT_ALLY_BASE + 242, "Recruited Friendly Mephisto to your squad!",
-                "Ally: Andariel", ACT_ALLY_BASE + 156, "Recruited Friendly Andariel to your squad!"), rowLp());
-        squadTab.addView(makeActionBtn("Ally: 3x Hell Cow Guard", ACT_ALLY_BASE + 391,
-                "Recruited 3 Friendly Hell Cows to your squad!"), rowLp());
+                "Summon Demon Squad", ACT_SUMMON_DEMON_SQUAD,
+                "Summoning Demon Casters (Tainted, Defiler, Goatman, Fire Golem & 4x Mages)!",
+                "Recruit Fallen (Revive)", ACT_REVIVE_ENEMIES,
+                "Reviving up to 5 nearby slain enemies to fight for you with their skills!"), rowLp());
 
         squadTab.addView(makeSectionLabel("SQUAD TACTICS & FORMATION"));
         squadStanceBtn = addCycleRow(squadTab, "Squad Stance", () -> {
