@@ -55,6 +55,7 @@ enum {
     DM_MOD_ACT_MONSTER_RIOT       = 24,   // 1-tap cast Lv 40 Confuse directly onto nearest enemy pack
     DM_MOD_ACT_SUMMON_DEMON_SQUAD = 25,   // 1-tap summon Warlock Demon & Caster Squad (Tainted, Defiler, Goatman, 3x Mages)
     DM_MOD_ACT_REVIVE_ENEMIES     = 26,   // 1-tap cast Lv 35 Revive on nearby slain enemies to recruit them with their skills
+    DM_MOD_ACT_DISMISS_SQUAD      = 27,   // 1-tap despawn all summoned squadmates (keeps hired Mercenary safe)
     DM_MOD_ACT_WARP_BASE          = 100,  // 100 + level_id (1..255)
     DM_MOD_ACT_DROP_BUILD         = 500,  // 500 + build_id (1..16): legacy drop build gear
     DM_MOD_ACT_SPAWN_BASE         = 1000, // 1000 + monster_class_id (hostile)
@@ -68,5 +69,8 @@ int  dm_modmenu_in_game(void);
 
 // Called from diag.c on every server tick (player == 0 when not in a game)
 void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player);
+
+// Optional client-thread tick (called from dm_world.c dm_world_pump for client-thread Map Reveal)
+void dm_modmenu_client_tick(uint8_t *b);
 
 #endif

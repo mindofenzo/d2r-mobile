@@ -1,4 +1,4 @@
-// In-app Android Mod Menu v6.2 backend for D2R Mobile (AI Squad + Formation + Merc Roles/Auras).
+// In-app Android Mod Menu v6.3 backend for D2R Mobile (AI Squad + Formation + Merc Roles/Auras).
 // Runs on the server tick (dm_modmenu_server_tick called from diag.c) and exposes
 // thread-safe atomic controls called from JNI (jni_android.c).
 //
@@ -175,6 +175,8 @@ static _Atomic int g_pending_squad_summon  = 0;
 static _Atomic int g_pending_squad_regroup = 0;
 static _Atomic int g_pending_riot          = 0;
 static _Atomic int g_pending_ally_spawn    = 0;
+static _Atomic int g_pending_dismiss_squad = 0;
+static _Atomic int g_client_tick_seen      = 0;
 
 // Delta tracking so toggling modifiers or switching builds cleanly restores original stats
 static int g_applied_xp_pct     = -1;
@@ -1518,6 +1520,39 @@ static int regroup_squad_around_player(uint8_t *b, uint64_t G, uint64_t player, 
     return moved;
 }
 
+
+// Despawn all summoned squadmates (pet types != 7, keeping hired Mercenary safe) with no-drop flag
+static int dismiss_summoned_squad(uint8_t *b, uint64_t G, uint64_t player) {
+    g_sq_len = 0;
+    g_sq_idx = 0;
+    uint64_t pd  = rd64(player + 0x10);
+    uint64_t lst = pd ? rd64(pd + 0x98) : 0;
+    uint64_t arr = lst ? rd64(lst) : 0;
+    uint64_t T   = rd64((uint64_t)(uintptr_t)(b + DA(0x2d64a18) + (uint64_t)(*(volatile uint8_t *)(uintptr_t)(G + 0x106)) * 16));
+    uint32_t nt  = T ? *(volatile uint32_t *)(uintptr_t)(T + 0x1300) : 0;
+    if (!arr || nt == 0 || nt > 64) return 0;
+
+    void (*kill_mon)(uint64_t, uint64_t, uint64_t, int) =
+        (void (*)(uint64_t, uint64_t, uint64_t, int))(uintptr_t)(b + DA(0x7d82b0));
+
+    int killed = 0;
+    for (uint32_t ty = 1; ty < nt; ty++) {
+        if (ty == 7) continue; // keep hired Mercenary alive!
+        int guard = 0;
+        for (uint64_t nd = rd64(arr + (uint64_t)ty * 0x20); nd && guard < 64; nd = rd64(nd + 0x18), guard++) {
+            uint32_t id = *(volatile uint32_t *)(uintptr_t)(nd + 4);
+            uint64_t u = find_server_unit(G, 1, id);
+            if (!u) continue;
+            uint32_t md = *(volatile uint32_t *)(uintptr_t)(u + 0xc);
+            if (md == 0 || md == 12) continue;
+            *(uint32_t *)(uintptr_t)(u + 0x124) |= 0x20000u; // bypass treasure drop
+            kill_mon(G, u, 0, 1);
+            killed++;
+        }
+    }
+    return killed;
+}
+
 // Scale all active squadmates & Mercenary according to Squad Power, Squad Stance, Merc Role, and Merc Party Aura
 static void pump_squad_stats_and_aura(uint8_t *b, uint64_t G, uint64_t player) {
     int power  = atomic_load(&g_squad_power);
@@ -1829,6 +1864,7 @@ void dm_modmenu_action(int action) {
         case DM_MOD_ACT_MONSTER_RIOT:      atomic_store(&g_pending_riot, 1); break;
         case DM_MOD_ACT_SUMMON_DEMON_SQUAD: atomic_store(&g_pending_squad_summon, 3); break;
         case DM_MOD_ACT_REVIVE_ENEMIES:    atomic_store(&g_pending_squad_summon, 4); break;
+        case DM_MOD_ACT_DISMISS_SQUAD:     atomic_store(&g_pending_dismiss_squad, 1); break;
         case DM_MOD_ACT_PACK_ENIGMA:
         case DM_MOD_ACT_PACK_SPIRIT:
         case DM_MOD_ACT_PACK_INSIGHT:
@@ -2045,6 +2081,10 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
     }
 
     // 1a-2b. v6 AI Squad Summoner, Formation Regroup, Tactical Stance & Merc Aura
+    if (atomic_exchange(&g_pending_dismiss_squad, 0) && alive) {
+        int nk = dismiss_summoned_squad(b, G, player);
+        LOG("modmenu: dismissed %d summoned squadmates (kept merc)", nk);
+    }
     int sq_req = atomic_exchange(&g_pending_squad_summon, 0);
     if (sq_req > 0 && alive) {
         queue_squad_summon(sq_req, atomic_load(&g_squad_stance), tq);
@@ -2126,8 +2166,8 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
         pump_squad_stats_and_aura(b, G, player);
     }
 
-    // 1a-3. Full Map Reveal (Maphack) when toggled ON
-    if (alive && atomic_load(&g_map_reveal)) {
+    // 1a-3. Full Map Reveal (Maphack) — handled on client thread when dm_modmenu_client_tick is wired
+    if (alive && atomic_load(&g_map_reveal) && !atomic_load(&g_client_tick_seen)) {
         step_full_map_reveal(b, G, player, tq);
     } else if (g_mr_lv_done || g_mr_lv_seen) {
         g_mr_lv_seen = 0;
@@ -2430,4 +2470,60 @@ void dm_modmenu_server_tick(uint8_t *b, uint64_t G, uint64_t player) {
         if (next > 990000) next = 990000;
         ss(b, player, STAT_GOLD, next);
     }
+}
+
+// Client-thread Full Map Reveal (runs on the exact same main thread as dm_world.c's w_map_mark_step)
+void dm_modmenu_client_tick(uint8_t *b) {
+    atomic_store(&g_client_tick_seen, 1);
+    static uint64_t c_lv_seen = 0, c_lv_done = 0;
+    static uint32_t c_wait = 0;
+    if (!b || !atomic_load(&g_map_reveal)) {
+        c_lv_seen = 0;
+        c_lv_done = 0;
+        c_wait = 0;
+        return;
+    }
+    uint32_t cid = *(volatile uint32_t *)(uintptr_t)(b + DA(0x2d20e4c));
+    if (!cid) return;
+    uint64_t pl = ((uint64_t (*)(uint32_t))(uintptr_t)(b + DA(0x45f9d0)))(cid);
+    if (!pl) return;
+    uint64_t pp = rd64(pl + 0x38);
+    uint64_t r1 = pp ? rd64(pp + 0x20) : 0;
+    uint64_t r2 = r1 ? rd64(r1 + 0x18) : 0;
+    uint64_t lv = r2 ? rd64(r2 + 0x90) : 0;
+    if (!lv) return;
+
+    extern _Atomic int g_dm_game_ver;
+    int ver = atomic_load(&g_dm_game_ver);
+    if (ver < 0 || ver > 3) return;
+
+    if (lv != c_lv_seen) {
+        c_lv_seen = lv;
+        c_wait = 20;
+        return;
+    }
+    if (lv == c_lv_done) return;
+    if (c_wait > 0) { c_wait--; return; }
+
+    uint32_t lvno = *(volatile uint32_t *)(uintptr_t)(lv + 0x1f8);
+    if (lvno == 1 || lvno == 40 || lvno == 75 || lvno == 103 || lvno == 109) {
+        c_lv_done = lv;
+        return;
+    }
+
+    uint64_t map = rd64(lv + 0x1c8);
+    uint64_t cb  = map ? rd64(map + 0x838) : 0;
+    if (!cb) return;
+
+    int revealed = 0, total = 0;
+    for (uint64_t r = rd64(lv + 0x10); r && total < 4096; r = rd64(r + 0x48), total++) {
+        ((void (*)(int, uint64_t))(uintptr_t)(b + DA(0x52dcc0)))(ver, r);
+        uint64_t ar = rd64(r + 0x58);
+        if (ar) {
+            ((void (*)(uint64_t))(uintptr_t)cb)(ar);
+            revealed++;
+        }
+    }
+    c_lv_done = lv;
+    LOG("modmenu: client-thread full map revealed for level %u (ver=%d, %d/%d rooms)", lvno, ver, revealed, total);
 }
